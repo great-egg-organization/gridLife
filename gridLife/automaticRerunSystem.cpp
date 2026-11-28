@@ -1,4 +1,5 @@
 #include "automaticRerunSystem.h"
+#include <cassert>
 #include <stdexcept>
 
 
