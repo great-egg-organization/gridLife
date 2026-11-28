@@ -1,6 +1,5 @@
 #pragma once
 #include <cstddef>
-#include <cstdint>
 #include "sfmlProxyTypes.h"
 
 namespace sc{
@@ -10,7 +9,6 @@ namespace sc{
 	constexpr int MUTATION_RATE_PER_LEVEL_DENOMINATOR_LENGTH = 3;
 	
 	constexpr size_t GENOME_SIZE = 1 << 5; // must be a power of 2
-	constexpr uint32_t CELL_LIFETIME = 80;
 	constexpr float CELL_TICK_ENERGY_CONSUMPTION = 0.0f;
 	constexpr float CELL_TICK_ENERGY_DECAY_FACTOR = 1.0f;
 	constexpr float LEAF_TICK_BASE_ENERGY_GEN = 5.5f; // interpolation based on organic matter, max at lethal
@@ -19,8 +17,8 @@ namespace sc{
 	constexpr float ROOT_EFFICIENCY = 1.2f;
 	constexpr float ANTENNA_SOIL_TICK_DEPLETION_FRACTION = 0.05f;
 	constexpr float ANTENNA_EFFICIENCY = 1.2f;
-	constexpr float SPROUT_ENERGY_EXPENDITURE_FRACTION = 0.5f; // fraction of the sprout's available energy consumed to execute its genome
-	constexpr float LIFETIME_PER_ENERGY_EXPENDED[6] = {0, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f}; // NONE, LEAF, BRANCH, SPROUT, ROOT, ANTENNA
+	constexpr float SPROUT_ENERGY_EXPENDITURE_FRACTION = 0.1f; // fraction of the sprout's available energy consumed to execute its genome
+	constexpr float ENERGY_EXPENDED_PER_LIFETIME[6] = {0, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}; // NONE, LEAF, BRANCH, SPROUT, ROOT, ANTENNA
 	constexpr float CELL_CREATE_COSTS[6] = {0, 500, 80, 80, 500, 300}; // NONE, LEAF, BRANCH, SPROUT, ROOT, ANTENNA
 	constexpr float CELL_INITIAL_ENERGY = 10;
 	constexpr float LETHAL_ORGANIC_MATTER = 1200;
@@ -42,6 +40,6 @@ namespace sc{
 	
 	constexpr char UPDATED_FLAG = 127;
 	
-	constexpr sf::Vector2i BLOCK_DIM = sf::Vector2i{512, 512};
+	constexpr sf::Vector2i BLOCK_DIM = sf::Vector2i{64, 64};
 	constexpr size_t BLOCK_CELL_COUNT = BLOCK_DIM.x*BLOCK_DIM.y;
 }

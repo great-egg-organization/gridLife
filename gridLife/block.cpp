@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <immintrin.h>
+#include <iostream>
 #include <math.h>
 #include <memory.h>
 #include <random>
@@ -210,8 +211,8 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
   memset(cellGenomeIdxGrid.data(), 0, cellGenomeIdxGrid.size() * sizeof(cellGenomeIdxGrid[0]));
   
   int ind = 0;
-  for (int x=4; x < sc::BLOCK_DIM.x; x+=8){
-    for (int y=4; y < sc::BLOCK_DIM.y; y+=8){
+  for (int x=4; x < sc::BLOCK_DIM.x; x+=16){
+    for (int y=4; y < sc::BLOCK_DIM.y; y+=16){
       Genome sampleGenome;
   		std::uniform_int_distribution<unsigned char> cellTypeDist(0, 4);
   		std::uniform_int_distribution<unsigned char> jumpDist(0, sc::GENOME_SIZE-1);
@@ -226,8 +227,8 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
       ++ind;
       CellCluster& cluster = getCluster(pos);
   		cluster.lType[pos.x%32] = SPROUT;
-  		cluster.lEnergy[pos.x%32] = 9000.0f;
-  		cluster.lTimeToLive[pos.x%32] = sc::CELL_LIFETIME;
+  		cluster.lEnergy[pos.x%32] = 1000.0f;
+  		cluster.lTimeToLive[pos.x%32] = 100;
     }
   }
   
@@ -504,28 +505,19 @@ void Block::updateSprout(sf::Vector2i pos) {
   sf::Vector2i rightD = forward.perpendicular();
 
   sf::Vector2i rightP = wrapToBlockDim(pos + rightD);
-  CellCluster *rClust;
-  uint *rGenIdx;
-  uint *rCGen;
-  rClust = &getCluster(rightP);
-  rGenIdx = &cellGenomeIdxGrid[rightP.x + sc::BLOCK_DIM.x * rightP.y];
-  rCGen = &cellNextGenGrid[rightP.x + sc::BLOCK_DIM.x * rightP.y];
+  CellCluster* rClust = &getCluster(rightP);
+  uint* rGenIdx = &cellGenomeIdxGrid[rightP.x + sc::BLOCK_DIM.x * rightP.y];
+  uint* rCGen = &cellNextGenGrid[rightP.x + sc::BLOCK_DIM.x * rightP.y];
 
   sf::Vector2i leftP = wrapToBlockDim(pos - rightD);
-  CellCluster *lClust;
-  uint *lGenIdx;
-  uint *lCGen;
-  lClust = &getCluster(leftP);
-  lGenIdx = &cellGenomeIdxGrid[leftP.x + sc::BLOCK_DIM.x * leftP.y];
-  lCGen = &cellNextGenGrid[leftP.x + sc::BLOCK_DIM.x * leftP.y];
+  CellCluster* lClust = &getCluster(leftP);
+  uint* lGenIdx = &cellGenomeIdxGrid[leftP.x + sc::BLOCK_DIM.x * leftP.y];
+  uint* lCGen = &cellNextGenGrid[leftP.x + sc::BLOCK_DIM.x * leftP.y];
 
   sf::Vector2i frontP = wrapToBlockDim(pos + forward);
-  uint *fGenIdx;
-  uint *fCGen;
-  CellCluster *fClust;
-  fClust = &getCluster(frontP);
-  fGenIdx = &cellGenomeIdxGrid[frontP.x + sc::BLOCK_DIM.x * frontP.y];
-  fCGen = &cellNextGenGrid[frontP.x + sc::BLOCK_DIM.x * frontP.y];
+  CellCluster* fClust = &getCluster(frontP);
+  uint* fGenIdx = &cellGenomeIdxGrid[frontP.x + sc::BLOCK_DIM.x * frontP.y];
+  uint* fCGen = &cellNextGenGrid[frontP.x + sc::BLOCK_DIM.x * frontP.y];
 
   CellType &cellForwardType = fClust->lType[frontP.x % 32];
 	
@@ -537,7 +529,6 @@ void Block::updateSprout(sf::Vector2i pos) {
   uint32_t numCreatedCells = 1 + (currentGen.right != NONE) + (currentGen.left != NONE);
   float energyExpended = currentCellEnergy * sc::SPROUT_ENERGY_EXPENDITURE_FRACTION;
   float creationCost = sc::CELL_INITIAL_ENERGY * numCreatedCells;
-  float lifetimeEnergyShare = energyExpended / numCreatedCells;
 
   CellType &cellRightType = rClust->lType[rightP.x % 32];
   CellType &cellLeftType = lClust->lType[leftP.x % 32];
@@ -564,14 +555,15 @@ void Block::updateSprout(sf::Vector2i pos) {
     kill(leftP);
     ADD_CHECK([&](){return verifyGridIntegrity();});
   }
+  
+  uint32_t lifetimeShare = energyExpended / (sc::ENERGY_EXPENDED_PER_LIFETIME[currentGen.left] + sc::ENERGY_EXPENDED_PER_LIFETIME[currentGen.right] + sc::ENERGY_EXPENDED_PER_LIFETIME[BRANCH]) + 1;
 
-  fClust->lEnergy[frontP.x % 32] = currentCellEnergy - energyExpended - creationCost;
   fClust->lnewEnergy[frontP.x % 32] = currentCellEnergy - energyExpended - creationCost;
   fClust->lParent[frontP.x % 32] = parentBitmask;
   size_t nextGenInd = currentGen.nextGenSuccess;
   *fCGen = nextGenInd;
   *fGenIdx = cellGenomeIdxGrid[sproutInd];
-  fClust->lTimeToLive[frontP.x % 32] = sc::CELL_LIFETIME + (uint32_t)(sc::LIFETIME_PER_ENERGY_EXPENDED[SPROUT] * lifetimeEnergyShare);
+  fClust->lTimeToLive[frontP.x % 32] = lifetimeShare + cluster.lTimeToLive[pos.x%32];
   cellForwardType = SPROUT;
   fClust->lUpdated[frontP.x % 32] = sc::UPDATED_FLAG;
 
@@ -585,7 +577,7 @@ void Block::updateSprout(sf::Vector2i pos) {
     rClust->lEnergy[rightP.x % 32] = sc::CELL_INITIAL_ENERGY;
     rClust->lnewEnergy[rightP.x % 32] = sc::CELL_INITIAL_ENERGY;
     rClust->lParent[rightP.x % 32] = bitmaskFromOffset(-rightD);
-    rClust->lTimeToLive[rightP.x % 32] = sc::CELL_LIFETIME + (uint32_t)(sc::LIFETIME_PER_ENERGY_EXPENDED[currentGen.right] * lifetimeEnergyShare);
+    rClust->lTimeToLive[rightP.x % 32] = lifetimeShare;
     rClust->lUpdated[rightP.x % 32] = sc::UPDATED_FLAG;
     if (currentGen.right == SPROUT) {
       cluster.lEnergyDir[pos.x % 32] |= bitmaskFromOffset(rightD);
@@ -598,8 +590,7 @@ void Block::updateSprout(sf::Vector2i pos) {
       if (mutateGenome(nGen.genes.data(), nGen.genes.data() + nGen.genes.size(), randomState)) {
         genomes.emplace_back(std::move(nGen));
       } else {
-        // TODO
-        //++genomes[cellGenomeIdxGrid[sproutInd]].ownerCount;
+        ++genomes[cellGenomeIdxGrid[sproutInd]].ownerCount;
       }
     } else {
       rClust->lEnergyDir[rightP.x % 32] = bitmaskFromOffset(-rightD);
@@ -610,7 +601,7 @@ void Block::updateSprout(sf::Vector2i pos) {
     lClust->lEnergy[leftP.x % 32] = sc::CELL_INITIAL_ENERGY;
     lClust->lnewEnergy[leftP.x % 32] = sc::CELL_INITIAL_ENERGY;
     lClust->lParent[leftP.x % 32] = bitmaskFromOffset(rightD);
-    lClust->lTimeToLive[leftP.x % 32] = sc::CELL_LIFETIME + (uint32_t)(sc::LIFETIME_PER_ENERGY_EXPENDED[currentGen.left] * lifetimeEnergyShare);
+    lClust->lTimeToLive[leftP.x % 32] = lifetimeShare;
     lClust->lUpdated[leftP.x % 32] = sc::UPDATED_FLAG;
     if (currentGen.left == SPROUT) {
       cluster.lEnergyDir[pos.x % 32] |= bitmaskFromOffset(-rightD);
@@ -623,8 +614,7 @@ void Block::updateSprout(sf::Vector2i pos) {
       if (mutateGenome(nGen.genes.data(), nGen.genes.data() + nGen.genes.size(), randomState)) {
         genomes.emplace_back(std::move(nGen));
       } else {
-        // TODO
-        //++genomes[cellGenomeIdxGrid[sproutInd]].ownerCount;
+        ++genomes[cellGenomeIdxGrid[sproutInd]].ownerCount;
       }
     } else {
     	lClust->lEnergyDir[leftP.x % 32] = bitmaskFromOffset(rightD);
@@ -695,8 +685,7 @@ void Block::kill(sf::Vector2i pos) {
   assert(selfType);
 
   if (selfType == SPROUT && cellGenomeIdxGrid[pos.x + pos.y * sc::BLOCK_DIM.x] < genomes.size()) {
-    // TODO
-    //--sim->genomes[cellGenomeIdxGrid[pos.x+pos.y*sc::BLOCK_DIM.x]].ownerCount;
+    --genomes[cellGenomeIdxGrid[pos.x+pos.y*sc::BLOCK_DIM.x]].ownerCount;
   }
 
   selfType = NONE;
@@ -725,13 +714,13 @@ void Block::kill(sf::Vector2i pos) {
   }
   
   // possibly redundant
-  /*constexpr sf::Vector2i adjacentOffs[4] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+  constexpr sf::Vector2i adjacentOffs[4] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
   for (const sf::Vector2i &o : adjacentOffs){
     sf::Vector2i _pos = wrapToBlockDim(pos + o);
     CellCluster& clust = getCluster(_pos);
     clust.lEnergyDir[_pos.x%32] &= ~bitmaskFromOffset(-o);
     clust.lParent[_pos.x%32] &= ~bitmaskFromOffset(-o);
-  }*/
+  }
 }
 
 void Block::redirectEnergyToParent(sf::Vector2i pos, char parent){

@@ -67,7 +67,7 @@ void interactiveSim() {
     simulation.simulator->render(&win);
     win.display();
 		
-		for (int i=0; i < 100; ++i){
+		for (int i=0; i < 1; ++i){
 		  simulation.step();
 		}
   }
