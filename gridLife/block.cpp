@@ -400,13 +400,24 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
 
   __m256i ZERO = _mm256_setzero_si256();
   
-  cells.energyDir = _mm256_blendv_epi8(cells.energyDir, cells.parent, _mm256_and_si256(_mm256_cmpeq_epi8(cells.energyDir, ZERO), updateMask));
+  __m256i zeroEnergyDirs = _mm256_and_si256(_mm256_cmpeq_epi8(cells.energyDir, ZERO), updateMask);
+  cells.energyDir = _mm256_blendv_epi8(cells.energyDir, cells.parent, zeroEnergyDirs);
   int movedMaskNoEnergyDir = _mm256_movemask_epi8(_mm256_and_si256(updateMask, _mm256_cmpeq_epi8(cells.energyDir, ZERO)));
   while (movedMaskNoEnergyDir) {
     ADD_CHECK([&](){return verifyGridIntegrity();});
     kill(pos + sf::Vector2i(__builtin_ctz(movedMaskNoEnergyDir), 0));
     ADD_CHECK([&](){return verifyGridIntegrity();});
     movedMaskNoEnergyDir &= movedMaskNoEnergyDir - 1;
+  }
+
+  int redirectedMask = _mm256_movemask_epi8(_mm256_and_si256(zeroEnergyDirs, _mm256_cmpgt_epi8(cells.parent, ZERO)));
+  while (redirectedMask) {
+    int i = __builtin_ctz(redirectedMask);
+    redirectedMask &= redirectedMask - 1;
+    sf::Vector2i cellPos = pos + sf::Vector2i{i, 0};
+    char parentDir = getCluster(cellPos).lParent[cellPos.x % 32];
+    sf::Vector2i parentPos = wrapToBlockDim(cellPos + offsetFromBitmask(parentDir));
+    getCluster(parentPos).lEnergyDir[parentPos.x % 32] &= ~oppositeDirectionBitmask(parentDir);
   }
 
   __m256i energyTransferBitmasks = _mm256_blendv_epi8(ZERO, cells.energyDir, updateMask);
@@ -746,6 +757,25 @@ void Block::redirectEnergyToParent(sf::Vector2i pos, char parent){
 }
 
 bool Block::verifyGridIntegrity() const {
+  constexpr char DIR_BITS = sc::ABOVEBIT | sc::BELOWBIT | sc::LEFTBIT | sc::RIGHTBIT;
+  std::vector<uint8_t> color(sc::BLOCK_CELL_COUNT, 0);
+
+  auto cellPos = [](uint32_t idx) {
+    return sf::Vector2i{(int)(idx % sc::BLOCK_DIM.x), (int)(idx / sc::BLOCK_DIM.x)};
+  };
+  auto neighborIdx = [&cellPos](uint32_t idx, char dir) {
+    sf::Vector2i pos = wrapToBlockDim(cellPos(idx) + offsetFromBitmask(dir));
+    return (uint32_t)(pos.x + pos.y * sc::BLOCK_DIM.x);
+  };
+  auto parentDirOf = [&](uint32_t idx) {
+    sf::Vector2i pos = cellPos(idx);
+    return ((const char *)&getCluster(pos).parent)[pos.x % 32];
+  };
+  auto energyDirsOf = [&](uint32_t idx) {
+    sf::Vector2i pos = cellPos(idx);
+    return ((const char *)&getCluster(pos).energyDir)[pos.x % 32];
+  };
+
   for (int x = 0; x < sc::BLOCK_DIM.x; ++x) {
     for (int y = 0; y < sc::BLOCK_DIM.y; ++y) {
       sf::Vector2i pos(x, y);
@@ -761,10 +791,16 @@ bool Block::verifyGridIntegrity() const {
       if(__builtin_popcount(parent) > 1){
         return false;
       }
+      if (parent & ~DIR_BITS){
+        return false;
+      }
       if (selfType && ((int *)getCluster(pos).timeToLive)[pos.x % 32] < 0){
         return false;
       }
       char energyDirs = ((char *)&getCluster(pos).energyDir)[pos.x % 32];
+      if (energyDirs & ~DIR_BITS){
+        return false;
+      }
       while (energyDirs) {
         char next = energyDirs & (energyDirs - 1);
         sf::Vector2i targetPos = wrapToBlockDim(pos + offsetFromBitmask(energyDirs ^ next));
@@ -785,6 +821,62 @@ bool Block::verifyGridIntegrity() const {
       }
       if(std::isnan(((float *)getCluster(pos).energy)[pos.x % 32])){
         return false;
+      }
+    }
+  }
+
+  std::vector<uint32_t> chain;
+  for (uint32_t i = 0; i < sc::BLOCK_CELL_COUNT; ++i) {
+    if (color[i]) {
+      continue;
+    }
+    chain.clear();
+    uint32_t j = i;
+    bool reachedRoot = false;
+    while (!color[j]) {
+      color[j] = 1;
+      chain.push_back(j);
+      char parent = parentDirOf(j);
+      if (!parent) {
+        reachedRoot = true;
+        break;
+      }
+      j = neighborIdx(j, parent);
+    }
+    if (!reachedRoot && color[j] == 1) {
+      return false;
+    }
+    for (uint32_t k : chain) {
+      color[k] = 2;
+    }
+  }
+
+  std::fill(color.begin(), color.end(), 0);
+  std::vector<std::pair<uint32_t, char>> dfs;
+  for (uint32_t i = 0; i < sc::BLOCK_CELL_COUNT; ++i) {
+    if (color[i]) {
+      continue;
+    }
+    color[i] = 1;
+    dfs.clear();
+    dfs.push_back({i, energyDirsOf(i)});
+    while (!dfs.empty()) {
+      uint32_t u = dfs.back().first;
+      char remaining = dfs.back().second;
+      if (!remaining) {
+        color[u] = 2;
+        dfs.pop_back();
+        continue;
+      }
+      char bit = remaining & -remaining;
+      dfs.back().second = remaining & (remaining - 1);
+      uint32_t v = neighborIdx(u, bit);
+      if (color[v] == 1) {
+        return false;
+      }
+      if (!color[v]) {
+        color[v] = 1;
+        dfs.push_back({v, energyDirsOf(v)});
       }
     }
   }
