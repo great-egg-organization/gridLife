@@ -60,8 +60,6 @@ void interactiveSim() {
     win.setView(view);
   }
 
-  sf::Clock downtime;
-
   while (win.isOpen()) {
     doWindowEvents(win, lastMousePos);
 

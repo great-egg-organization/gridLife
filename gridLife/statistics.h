@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 
 enum CellType : unsigned char { NONE, LEAF, BRANCH, SPROUT, ROOT, ANTENNA, CELL_TYPE_COUNT };
 
@@ -27,4 +28,6 @@ struct Statistics {
   std::array<float, ENERGY_CONSUMPTION_CAUSE_COUNT> energyConsumed{};
   std::array<std::array<uint64_t, CELL_TYPE_COUNT>, DEATH_CAUSE_COUNT> deaths{};
   std::array<uint64_t, CELL_TYPE_COUNT> cellsProduced{};
+  
+  operator std::string();
 };

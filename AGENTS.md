@@ -14,3 +14,4 @@ There shall never be tests in this repository. Checks of program validity shall 
 When running in Debug mode, a breakpoint can then be set on dummyFunction(), which will attempt to halt on the ADD_CHECK run before the first one that has a lambda evaluating to false.
 ADD_CHECKs with bools will cause the previous ADD_CHECK to fail if supplied with false.
 Alternatively, building with -DGRID_CHECK_CRASH:BOOL=true (or the premade BUILDDEBUGCRASH) makes every fired check abort the program immediately when it evaluates to false;
+Collected statistics can be printed with the premade conversion to std::string, also don't worry about NONE consuming energy, it's due to decay and energy not being reset when a cell goes from something to nothing

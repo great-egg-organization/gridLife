@@ -9,6 +9,23 @@ option(GRID_CHECK_CRASH "Make ADD_CHECK abort immediately when any check fires (
 option(collect_stats "Collect simulation statistics (exposed through Block::stats)" OFF)
 
 if (interactive_sim)
+	set(SFML_VERSION "3.1.0")
+	
+	include(FetchContent)
+
+	FetchContent_Declare(
+    sfml
+    GIT_REPOSITORY "https://github.com/SFML/SFML.git"
+    GIT_TAG        "${SFML_VERSION}"
+	)
+
+	FetchContent_GetProperties(sfml)
+	if(NOT sfml_POPULATED)
+    FetchContent_MakeAvailable(sfml)
+	endif()
+endif()
+
+if (interactive_sim)
 	message("Building with gui!")
 	add_compile_definitions(INTERACTIVE_SIM)
 else()
@@ -37,23 +54,6 @@ set (FullOutputDir "${CMAKE_SOURCE_DIR}/out/${CMAKE_SYSTEM_NAME}${OSBitness}/${C
 set (CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${FullOutputDir}/static libs")
 set (CMAKE_LIBRARY_OUTPUT_DIRECTORY "${FullOutputDir}")
 set (CMAKE_RUNTIME_OUTPUT_DIRECTORY "${FullOutputDir}")
-
-if (interactive_sim)
-	set(SFML_VERSION "3.1.0")
-	
-	include(FetchContent)
-
-	FetchContent_Declare(
-    sfml
-    GIT_REPOSITORY "https://github.com/SFML/SFML.git"
-    GIT_TAG        "${SFML_VERSION}"
-	)
-
-	FetchContent_GetProperties(sfml)
-	if(NOT sfml_POPULATED)
-    FetchContent_MakeAvailable(sfml)
-	endif()
-endif()
 
 # Include sub-projects.
 add_subdirectory("gridLife")
