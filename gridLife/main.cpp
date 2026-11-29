@@ -9,6 +9,7 @@
 #ifdef INTERACTIVE_SIM
 #include <SFML/Graphics.hpp>
 #include <SFML/Window.hpp>
+#include "renderer.h"
 
 void doWindowEvents(sf::RenderWindow &win, sf::Vector2i &lastMousePos) {
   std::optional<sf::Event> event = win.pollEvent();
@@ -50,6 +51,7 @@ void interactiveSim() {
   //win.setFramerateLimit(32);
   sf::Vector2i lastMousePos = sf::Mouse::getPosition(win);
   AutomaticRerunSystem simulation;
+  Renderer renderer;
 
   {
     sf::View view = win.getView();
@@ -64,7 +66,7 @@ void interactiveSim() {
     doWindowEvents(win, lastMousePos);
 
     win.clear();
-    simulation.simulator->render(&win);
+    renderer.render(*simulation.simulator, &win);
     win.display();
 		
 		for (int i=0; i < 1; ++i){

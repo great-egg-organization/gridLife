@@ -86,9 +86,6 @@ public:
   Block(AutomaticRerunSystem*);
 
   void step();
-#ifdef INTERACTIVE_SIM
-  void render(sf::RenderTarget *);
-#endif
 
   void kill(sf::Vector2i pos);
 

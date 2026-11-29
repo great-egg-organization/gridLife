@@ -1,4 +1,4 @@
-add_executable(gridLife "main.cpp" "block.cpp" "automaticRerunSystem.cpp")
+add_executable(gridLife "main.cpp" "block.cpp" "automaticRerunSystem.cpp" "renderer.cpp")
 
 # TODO remove dependencies when interactive_sim unset
 if (interactive_sim)
