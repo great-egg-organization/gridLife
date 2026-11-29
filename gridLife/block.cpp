@@ -141,7 +141,7 @@ bool mutateGenome(Gen* first, Gen* last, std::ranlux48 &engine) {
   pseudoCallstack.push(false);
   while (currentLeftBound < last){
     if (currentJumpDist == 1){
-      constexpr std::array possibilities = { NONE, LEAF, BRANCH, SPROUT, ANTENNA };
+      constexpr std::array possibilities = { NONE, LEAF, SPROUT, ROOT, ANTENNA };
       std::uniform_int_distribution<int> cellTypeDist(0, possibilities.size() - 1);
       std::uniform_int_distribution<int> jumpDist(0, sc::GENOME_SIZE-1);
       currentLeftBound->left = possibilities[cellTypeDist(engine)];
@@ -170,6 +170,7 @@ bool mutateGenome(Gen* first, Gen* last, std::ranlux48 &engine) {
     randomBitstring = randomBitstring >> sc::MUTATION_RATE_PER_LEVEL_DENOMINATOR_LENGTH;
     if (bitsLeft < sc::MUTATION_RATE_PER_LEVEL_DENOMINATOR_LENGTH){
       randomBitstring = engine();
+      bitsLeft = 48;
     }
     
 		if ((randomBitstring & MASK) < sc::MUTATION_RATE_PER_LEVEL_NUMERATOR){
