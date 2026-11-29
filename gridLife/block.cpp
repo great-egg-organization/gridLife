@@ -313,10 +313,10 @@ void Block::update32Cells(sf::Vector2i pos) {
     __m256 m = _mm256_setzero_ps();
     __m256 t = _mm256_set1_ps(sc::CELL_TICK_ENERGY_DECAY_FACTOR);
     
-    cluster.energy[0] = approachAVX2(s, m, t, cluster.energy[0]);
-    cluster.energy[1] = approachAVX2(s, m, t, cluster.energy[1]);
-    cluster.energy[2] = approachAVX2(s, m, t, cluster.energy[2]);
-    cluster.energy[3] = approachAVX2(s, m, t, cluster.energy[3]);
+    cluster.newEnergy[0] = approachAVX2(s, m, t, cluster.energy[0]);
+    cluster.newEnergy[1] = approachAVX2(s, m, t, cluster.energy[1]);
+    cluster.newEnergy[2] = approachAVX2(s, m, t, cluster.energy[2]);
+    cluster.newEnergy[3] = approachAVX2(s, m, t, cluster.energy[3]);
   }
 
   int updateMask = _mm256_movemask_epi8(toUpdate);
@@ -328,12 +328,9 @@ void Block::update32Cells(sf::Vector2i pos) {
 
   __m256i ZERO = _mm256_setzero_si256();
   __m256i ONE = _mm256_set1_epi32(1);
-  __m256i agingMask = _mm256_andnot_si256(_mm256_or_si256(_mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(BRANCH)), _mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(SPROUT))), toUpdate);
-  __m256i agingMasksLoop[4];
-  expand_32_bytes_signed(agingMask, agingMasksLoop[0], agingMasksLoop[1], agingMasksLoop[2], agingMasksLoop[3]);
 
   for (int i = 0; i < 4; ++i) {
-    cluster.timeToLive[i] = _mm256_sub_epi32(cluster.timeToLive[i], _mm256_blendv_epi8(ZERO, ONE, agingMasksLoop[i]));
+    cluster.timeToLive[i] = _mm256_sub_epi32(cluster.timeToLive[i], _mm256_blendv_epi8(ZERO, ONE, updateMasksLoop[i]));
 
     __m256i noMoreTimeToLive = _mm256_and_si256(_mm256_cmpeq_epi32(cluster.timeToLive[i], ZERO), updateMasksLoop[i]);
     int movedMaskTTL =_mm256_movemask_ps(_mm256_castsi256_ps(noMoreTimeToLive));
@@ -800,10 +797,6 @@ bool Block::verifyGridIntegrity() const {
         return false;
       }
       if (parent & ~DIR_BITS){
-        return false;
-      }
-      uint32_t timeToLive = ((uint32_t *)getCluster(pos).timeToLive)[pos.x % 32];
-      if (selfType && timeToLive > (uint32_t)INT32_MAX && timeToLive != sc::MAX_CELL_LIFETIME){
         return false;
       }
       char energyDirs = ((char *)&getCluster(pos).energyDir)[pos.x % 32];

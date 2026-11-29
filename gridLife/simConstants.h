@@ -10,7 +10,7 @@ namespace sc{
 	constexpr int MUTATION_RATE_PER_LEVEL_DENOMINATOR_LENGTH = 3;
 	
 	constexpr size_t GENOME_SIZE = 1 << 5; // must be a power of 2
-	constexpr float CELL_TICK_ENERGY_CONSUMPTION = 0.0f;
+	constexpr float CELL_TICK_ENERGY_CONSUMPTION = 1.0f;
 	constexpr float CELL_TICK_ENERGY_DECAY_FACTOR = 1.0f;
 	constexpr float LEAF_TICK_BASE_ENERGY_GEN = 5.5f; // interpolation based on organic matter, max at lethal
 	constexpr float LEAF_TICK_MAX_ENERGY_GEN = 18.0f;
@@ -43,6 +43,6 @@ namespace sc{
 	
 	constexpr char UPDATED_FLAG = 127;
 	
-	constexpr sf::Vector2i BLOCK_DIM = sf::Vector2i{64, 64};
+	constexpr sf::Vector2i BLOCK_DIM = sf::Vector2i{512, 512};
 	constexpr size_t BLOCK_CELL_COUNT = BLOCK_DIM.x*BLOCK_DIM.y;
 }
