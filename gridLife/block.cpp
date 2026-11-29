@@ -313,10 +313,10 @@ void Block::update32Cells(sf::Vector2i pos) {
     __m256 m = _mm256_setzero_ps();
     __m256 t = _mm256_set1_ps(sc::CELL_TICK_ENERGY_DECAY_FACTOR);
     
-    cluster.newEnergy[0] = approachAVX2(s, m, t, cluster.energy[0]);
-    cluster.newEnergy[1] = approachAVX2(s, m, t, cluster.energy[1]);
-    cluster.newEnergy[2] = approachAVX2(s, m, t, cluster.energy[2]);
-    cluster.newEnergy[3] = approachAVX2(s, m, t, cluster.energy[3]);
+    cluster.newEnergy[0] = approachAVX2(s, m, t, cluster.newEnergy[0]);
+    cluster.newEnergy[1] = approachAVX2(s, m, t, cluster.newEnergy[1]);
+    cluster.newEnergy[2] = approachAVX2(s, m, t, cluster.newEnergy[2]);
+    cluster.newEnergy[3] = approachAVX2(s, m, t, cluster.newEnergy[3]);
   }
 
   int updateMask = _mm256_movemask_epi8(toUpdate);
@@ -552,6 +552,7 @@ void Block::updateSprout(sf::Vector2i pos) {
       (cellRightType && (currentGen.right && currentGen.right != SPROUT)) || cellRightType == BRANCH ||
       (cellLeftType && (currentGen.left && currentGen.left != SPROUT)) || cellLeftType == BRANCH) {
     cellNextGenGrid[sproutInd] = currentGen.nextGenFail;
+    cluster.lnewEnergy[pos.x % 32] = std::max(cluster.lnewEnergy[pos.x % 32] - energyExpended, 0.0f);
     return;
   }
 
