@@ -5,6 +5,7 @@
 #include <atomic>
 #include <immintrin.h>
 #include <random>
+#include <cassert>
 #ifdef INTERACTIVE_SIM
 #include <SFML/Graphics.hpp>
 #include <SFML/Graphics/Shader.hpp>
@@ -73,9 +74,68 @@ struct CellCluster {
   };
 };
 
-constexpr sf::Vector2i offsetFromBitmask(char bitmask);
-constexpr char oppositeDirectionBitmask(char bitmask);
-constexpr char bitmaskFromOffset(sf::Vector2i offset);
+constexpr sf::Vector2i offsetFromBitmask(char bitmask) {
+  constexpr auto hashmap = [] {
+    constexpr size_t count = std::max(std::max(sc::ABOVEBIT, sc::BELOWBIT), std::max(sc::LEFTBIT, sc::RIGHTBIT)) + 1;
+    std::array<sf::Vector2i, count> result{};
+    result[sc::ABOVEBIT] = sf::Vector2i{0, 1};
+    result[sc::BELOWBIT] = sf::Vector2i{0, -1};
+    result[sc::LEFTBIT] = sf::Vector2i{-1, 0};
+    result[sc::RIGHTBIT] = sf::Vector2i{1, 0};
+    return result;
+  }();
+
+  assert(__builtin_popcount(bitmask) == 1);
+
+  return hashmap[bitmask];
+}
+
+constexpr char oppositeDirectionBitmask(char bitmask) {
+  constexpr auto hashmap = [] {
+    constexpr size_t count = sc::ABOVEBIT + sc::BELOWBIT + sc::LEFTBIT + sc::RIGHTBIT + 1;
+    std::array<char, count> result{};
+    for (size_t i = 0; i < count; ++i) {
+      if (i & sc::ABOVEBIT) {
+        result[i] |= sc::BELOWBIT;
+      }
+      if (i & sc::BELOWBIT) {
+        result[i] |= sc::ABOVEBIT;
+      }
+      if (i & sc::LEFTBIT) {
+        result[i] |= sc::RIGHTBIT;
+      }
+      if (i & sc::RIGHTBIT) {
+        result[i] |= sc::LEFTBIT;
+      }
+    }
+    return result;
+  }();
+
+  return hashmap[bitmask];
+}
+
+constexpr char bitmaskFromOffset(sf::Vector2i offset) {
+  if (offset.x == 0) {
+    if (offset.y == 1) {
+      return sc::ABOVEBIT;
+    }
+    if (offset.y == -1) {
+      return sc::BELOWBIT;
+    }
+  }
+  if (offset.y == 0) {
+    if (offset.x == 1) {
+      return sc::RIGHTBIT;
+    }
+    if (offset.x == -1) {
+      return sc::LEFTBIT;
+    }
+  }
+
+	assert(false);
+	return 0;
+}
+
 bool mutateGenome(Gen* first, Gen* last, std::ranlux48 &);
 sf::Vector2i wrapToBlockDim(sf::Vector2i);
 
