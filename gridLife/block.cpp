@@ -228,7 +228,7 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
       CellCluster& cluster = getCluster(pos);
   		cluster.lType[pos.x%32] = SPROUT;
   		cluster.lEnergy[pos.x%32] = 1000.0f;
-  		cluster.lTimeToLive[pos.x%32] = 100;
+  		cluster.lTimeToLive[pos.x%32] = sc::MAX_CELL_LIFETIME;
     }
   }
   
@@ -328,9 +328,12 @@ void Block::update32Cells(sf::Vector2i pos) {
 
   __m256i ZERO = _mm256_setzero_si256();
   __m256i ONE = _mm256_set1_epi32(1);
+  __m256i agingMask = _mm256_andnot_si256(_mm256_or_si256(_mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(BRANCH)), _mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(SPROUT))), toUpdate);
+  __m256i agingMasksLoop[4];
+  expand_32_bytes_signed(agingMask, agingMasksLoop[0], agingMasksLoop[1], agingMasksLoop[2], agingMasksLoop[3]);
 
   for (int i = 0; i < 4; ++i) {
-    cluster.timeToLive[i] = _mm256_sub_epi32(cluster.timeToLive[i], _mm256_blendv_epi8(ZERO, ONE, updateMasksLoop[i]));
+    cluster.timeToLive[i] = _mm256_sub_epi32(cluster.timeToLive[i], _mm256_blendv_epi8(ZERO, ONE, agingMasksLoop[i]));
 
     __m256i noMoreTimeToLive = _mm256_and_si256(_mm256_cmpeq_epi32(cluster.timeToLive[i], ZERO), updateMasksLoop[i]);
     int movedMaskTTL =_mm256_movemask_ps(_mm256_castsi256_ps(noMoreTimeToLive));
@@ -341,7 +344,10 @@ void Block::update32Cells(sf::Vector2i pos) {
     __m256 deathBySoilEnergy = _mm256_and_ps(_mm256_cmp_ps(cluster.soilEnergy[i],_mm256_set1_ps(sc::LETHAL_SOIL_ENERGY), _CMP_GT_OQ),_mm256_castsi256_ps(updateMasksLoop[i]));
     int movedMaskSE = _mm256_movemask_ps(deathBySoilEnergy);
 
-    int doomedMask = movedMaskTTL | movedMaskOM | movedMaskSE;
+    __m256 deathByNoEnergy = _mm256_and_ps(_mm256_cmp_ps(cluster.energy[i],_mm256_setzero_ps(), _CMP_LE_OQ),_mm256_castsi256_ps(updateMasksLoop[i]));
+    int movedMaskNoEnergy = _mm256_movemask_ps(deathByNoEnergy);
+
+    int doomedMask = movedMaskTTL | movedMaskOM | movedMaskSE | movedMaskNoEnergy;
 
     while (doomedMask) {
       ADD_CHECK([&](){return verifyGridIntegrity();});
@@ -462,7 +468,8 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
 
   for (int i = 0; i < 4; ++i) {
     __m256 countFloat = _mm256_cvtepi32_ps(energyTransferCounts[i]);
-    __m256 energyTransferAmounts = _mm256_blendv_ps(_mm256_div_ps(cells.energy[i], countFloat), _mm256_setzero_ps(), _mm256_cmp_ps(countFloat, _mm256_setzero_ps(), _CMP_EQ_OS));
+    __m256 transferableEnergy = _mm256_max_ps(_mm256_sub_ps(cells.energy[i], _mm256_set1_ps(sc::CELL_ENERGY_TRANSFER_BUFFER)), _mm256_setzero_ps());
+    __m256 energyTransferAmounts = _mm256_blendv_ps(_mm256_div_ps(transferableEnergy, countFloat), _mm256_setzero_ps(), _mm256_cmp_ps(countFloat, _mm256_setzero_ps(), _CMP_EQ_OS));
     cells.newEnergy[i] = _mm256_sub_ps(cells.newEnergy[i], _mm256_mul_ps(countFloat, energyTransferAmounts));
 
     // above
@@ -574,11 +581,12 @@ void Block::updateSprout(sf::Vector2i pos) {
   size_t nextGenInd = currentGen.nextGenSuccess;
   *fCGen = nextGenInd;
   *fGenIdx = cellGenomeIdxGrid[sproutInd];
-  fClust->lTimeToLive[frontP.x % 32] = lifetimeShare + cluster.lTimeToLive[pos.x%32];
+  fClust->lTimeToLive[frontP.x % 32] = sc::MAX_CELL_LIFETIME;
   cellForwardType = SPROUT;
   fClust->lUpdated[frontP.x % 32] = sc::UPDATED_FLAG;
 
   cluster.lType[pos.x % 32] = BRANCH;
+  cluster.lTimeToLive[pos.x % 32] = sc::MAX_CELL_LIFETIME;
   currentCellEnergy = sc::CELL_INITIAL_ENERGY;
   cluster.lnewEnergy[pos.x % 32] = sc::CELL_INITIAL_ENERGY;
   cluster.lEnergyDir[pos.x % 32] = oppositeDirectionBitmask(parentBitmask);
@@ -588,7 +596,7 @@ void Block::updateSprout(sf::Vector2i pos) {
     rClust->lEnergy[rightP.x % 32] = sc::CELL_INITIAL_ENERGY;
     rClust->lnewEnergy[rightP.x % 32] = sc::CELL_INITIAL_ENERGY;
     rClust->lParent[rightP.x % 32] = bitmaskFromOffset(-rightD);
-    rClust->lTimeToLive[rightP.x % 32] = lifetimeShare;
+    rClust->lTimeToLive[rightP.x % 32] = currentGen.right == SPROUT ? sc::MAX_CELL_LIFETIME : lifetimeShare;
     rClust->lUpdated[rightP.x % 32] = sc::UPDATED_FLAG;
     if (currentGen.right == SPROUT) {
       cluster.lEnergyDir[pos.x % 32] |= bitmaskFromOffset(rightD);
@@ -612,7 +620,7 @@ void Block::updateSprout(sf::Vector2i pos) {
     lClust->lEnergy[leftP.x % 32] = sc::CELL_INITIAL_ENERGY;
     lClust->lnewEnergy[leftP.x % 32] = sc::CELL_INITIAL_ENERGY;
     lClust->lParent[leftP.x % 32] = bitmaskFromOffset(rightD);
-    lClust->lTimeToLive[leftP.x % 32] = lifetimeShare;
+    lClust->lTimeToLive[leftP.x % 32] = currentGen.left == SPROUT ? sc::MAX_CELL_LIFETIME : lifetimeShare;
     lClust->lUpdated[leftP.x % 32] = sc::UPDATED_FLAG;
     if (currentGen.left == SPROUT) {
       cluster.lEnergyDir[pos.x % 32] |= bitmaskFromOffset(-rightD);
@@ -794,7 +802,8 @@ bool Block::verifyGridIntegrity() const {
       if (parent & ~DIR_BITS){
         return false;
       }
-      if (selfType && ((int *)getCluster(pos).timeToLive)[pos.x % 32] < 0){
+      uint32_t timeToLive = ((uint32_t *)getCluster(pos).timeToLive)[pos.x % 32];
+      if (selfType && timeToLive > (uint32_t)INT32_MAX && timeToLive != sc::MAX_CELL_LIFETIME){
         return false;
       }
       char energyDirs = ((char *)&getCluster(pos).energyDir)[pos.x % 32];
