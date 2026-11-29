@@ -211,8 +211,8 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
   memset(cellGenomeIdxGrid.data(), 0, cellGenomeIdxGrid.size() * sizeof(cellGenomeIdxGrid[0]));
   
   int ind = 0;
-  for (int x=4; x < sc::BLOCK_DIM.x; x+=16){
-    for (int y=4; y < sc::BLOCK_DIM.y; y+=16){
+  for (int x=4; x < sc::BLOCK_DIM.x; x+=8){
+    for (int y=4; y < sc::BLOCK_DIM.y; y+=8){
       Genome sampleGenome;
   		std::uniform_int_distribution<unsigned char> cellTypeDist(0, 4);
   		std::uniform_int_distribution<unsigned char> jumpDist(0, sc::GENOME_SIZE-1);
@@ -227,7 +227,7 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
       ++ind;
       CellCluster& cluster = getCluster(pos);
   		cluster.lType[pos.x%32] = SPROUT;
-  		cluster.lEnergy[pos.x%32] = 1000.0f;
+  		cluster.lEnergy[pos.x%32] = 9000.0f;
   		cluster.lTimeToLive[pos.x%32] = 100;
     }
   }
