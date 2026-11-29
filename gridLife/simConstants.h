@@ -35,6 +35,9 @@ namespace sc{
 	constexpr float SOIL_ENERGY_TICK_CHANGE_AMOUNT = 1.0f;
 	constexpr float SOIL_ENERGY_TICK_DECAY_FACTOR = 0.99f;
 	
+	constexpr size_t GENOME_STIMULUS_RESPONSE_COUNT = 4; // stimulus-response pairs per gene
+	constexpr float STIMULUS_MAX_SELF_ENERGY = 10000.0f; // upper bound of self energy stimulus ranges
+
 	enum Direction : char {
 		ABOVEBIT = 1,
 		BELOWBIT = 2,
