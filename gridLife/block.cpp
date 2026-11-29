@@ -134,11 +134,10 @@ bool mutateGenome(Gen* first, Gen* last, std::ranlux48 &engine) {
   
   bool anyMutation = false;
   int bitsLeft = 0;
-  size_t randomBitstring;
-  ptrdiff_t currentJumpDist = (last - first) / 2;
+  size_t randomBitstring = 0;
+  ptrdiff_t currentJumpDist = last - first;
   Gen* currentLeftBound = first;
   std::stack<char> pseudoCallstack;
-  pseudoCallstack.push(false);
   pseudoCallstack.push(false);
   while (currentLeftBound < last){
     if (currentJumpDist == 1){
@@ -152,7 +151,6 @@ bool mutateGenome(Gen* first, Gen* last, std::ranlux48 &engine) {
       
       anyMutation = true;
       ++currentLeftBound;
-      currentJumpDist = 2;
       
       while (pseudoCallstack.top()){
 		    currentJumpDist *= 2;
