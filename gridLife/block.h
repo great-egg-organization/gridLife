@@ -13,8 +13,7 @@
 #include <SFML/System/Vector2.hpp>
 #endif
 #include "sfmlProxyTypes.h"
-
-enum CellType : unsigned char { NONE, LEAF, BRANCH, SPROUT, ROOT, ANTENNA };
+#include "statistics.h"
 
 struct Gen {
   CellType left;
@@ -147,12 +146,16 @@ public:
 
   void step();
 
-  void kill(sf::Vector2i pos);
+  void kill(sf::Vector2i pos, DeathCause cause);
 
   [[nodiscard]] bool verifyGridIntegrity() const;
   
   [[nodiscard]] CellCluster &getCluster(sf::Vector2i pos);
   [[nodiscard]] const CellCluster &getCluster(sf::Vector2i pos) const;
+
+#ifdef COLLECT_STATS
+  Statistics stats;
+#endif
 
 private:
   std::array<CellCluster, sc::BLOCK_CELL_COUNT / 32> cells;
