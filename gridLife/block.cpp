@@ -389,6 +389,7 @@ void Block::update32Cells(sf::Vector2i pos) {
   	ADD_CHECK([this](){return verifyGridIntegrity();});
 	}
   
+  sproutMask = _mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(SPROUT));
   do32CellEnergyTransfers(pos, _mm256_andnot_si256(sproutMask, toUpdate));
   ADD_CHECK([this](){return verifyGridIntegrity();});
 
@@ -501,7 +502,7 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
       __m256 leftShifted = _mm256_loadu_ps((float *)&cells.newEnergy[i] + 1);
       if (i == 3) {
         int tmp = _mm256_extract_epi32(_mm256_castps_si256(maskedEnergyTransferAmounts), 7);
-        CellCluster &rCluster = getCluster(pos + sf::Vector2i{1, 0});
+        CellCluster &rCluster = getCluster(pos + sf::Vector2i{32, 0});
         ((float *)rCluster.newEnergy)[0] += *(float *)&tmp;
         maskedEnergyTransferAmounts = _mm256_castsi256_ps(_mm256_insert_epi32(_mm256_castps_si256(maskedEnergyTransferAmounts), 0, 7));
       }
@@ -574,7 +575,7 @@ void Block::updateSprout(sf::Vector2i pos) {
     ADD_CHECK([&](){return verifyGridIntegrity();});
   }
   
-  uint32_t lifetimeShare = energyExpended / (sc::ENERGY_EXPENDED_PER_LIFETIME[currentGen.left] + sc::ENERGY_EXPENDED_PER_LIFETIME[currentGen.right] + sc::ENERGY_EXPENDED_PER_LIFETIME[BRANCH]) + 1;
+  uint32_t lifetimeShare = currentCellEnergy / (sc::ENERGY_EXPENDED_PER_LIFETIME[currentGen.left] + sc::ENERGY_EXPENDED_PER_LIFETIME[currentGen.right] + sc::ENERGY_EXPENDED_PER_LIFETIME[BRANCH]) + 1;
 
   fClust->lnewEnergy[frontP.x % 32] = currentCellEnergy - energyExpended - creationCost;
   fClust->lParent[frontP.x % 32] = parentBitmask;
