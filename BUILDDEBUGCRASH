@@ -1,0 +1,2 @@
+cmake -S . -B out -DCMAKE_BUILD_TYPE:STRING=Debug -DGRID_CHECK_CRASH:BOOL=true
+cmake --build out --parallel 12
