@@ -552,7 +552,9 @@ void Block::updateSprout(sf::Vector2i pos) {
   CellType &cellRightType = rClust->lType[rightP.x % 32];
   CellType &cellLeftType = lClust->lType[leftP.x % 32];
 
-  if (currentCellEnergy < energyExpended + creationCost || cellForwardType == BRANCH ||
+  uint32_t lifetimeShare = energyExpended / (sc::ENERGY_EXPENDED_PER_LIFETIME[currentGen.left] + sc::ENERGY_EXPENDED_PER_LIFETIME[currentGen.right] + sc::ENERGY_EXPENDED_PER_LIFETIME[BRANCH]) + 1;
+
+  if (lifetimeShare < sc::MIN_INITIAL_LIFETIME || currentCellEnergy < energyExpended + creationCost || cellForwardType == BRANCH ||
       (cellRightType && (currentGen.right && currentGen.right != SPROUT)) || cellRightType == BRANCH ||
       (cellLeftType && (currentGen.left && currentGen.left != SPROUT)) || cellLeftType == BRANCH) {
     cellNextGenGrid[sproutInd] = currentGen.nextGenFail;
@@ -575,8 +577,6 @@ void Block::updateSprout(sf::Vector2i pos) {
     ADD_CHECK([&](){return verifyGridIntegrity();});
   }
   
-  uint32_t lifetimeShare = currentCellEnergy / (sc::ENERGY_EXPENDED_PER_LIFETIME[currentGen.left] + sc::ENERGY_EXPENDED_PER_LIFETIME[currentGen.right] + sc::ENERGY_EXPENDED_PER_LIFETIME[BRANCH]) + 1;
-
   fClust->lnewEnergy[frontP.x % 32] = currentCellEnergy - energyExpended - creationCost;
   fClust->lParent[frontP.x % 32] = parentBitmask;
   size_t nextGenInd = currentGen.nextGenSuccess;

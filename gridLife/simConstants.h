@@ -23,6 +23,7 @@ namespace sc{
 	constexpr float CELL_CREATE_COSTS[6] = {0, 500, 80, 80, 500, 300}; // NONE, LEAF, BRANCH, SPROUT, ROOT, ANTENNA
 	constexpr float CELL_INITIAL_ENERGY = 10;
 	constexpr uint32_t MAX_CELL_LIFETIME = UINT32_MAX; // lifetime of cells that never die of old age (branches and sprouts)
+	constexpr uint32_t MIN_INITIAL_LIFETIME = 8;
 	constexpr float CELL_ENERGY_TRANSFER_BUFFER = 5.0f; // energy a cell keeps for itself when transferring energy to neighbors
 	constexpr float LETHAL_ORGANIC_MATTER = 1200;
 	constexpr float NORMAL_SOIL_ENERGY_LEVEL = 800;
