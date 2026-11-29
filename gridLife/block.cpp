@@ -251,15 +251,51 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
 #define ADD_CHECK(x) autoRerunSys->addCheck(x)
 #endif
 
+static inline __m256 approachAVX2(__m256 s, __m256 m, __m256 t, __m256 x) {
+  // max(min(tx+s,m),tx-s)
+	
+	__m256 xMult = _mm256_mul_ps(x, t);
+  __m256 txPlusS = _mm256_add_ps(xMult, s);
+  __m256 txMinS = _mm256_sub_ps(xMult, s);
+  __m256 min = _mm256_min_ps(txPlusS, m);
+  return _mm256_max_ps(min, txMinS);
+}
+
 void Block::step() {
   size_t elementCount = cells.size();
   CellCluster *data = cells.data();
-  __m256i ZERO = _mm256_setzero_si256();
   for (size_t i = 0; i < elementCount; ++i) {
-    cells[i].updated = ZERO;
+    cells[i].updated = _mm256_setzero_si256();
     
-    // we could copy energy to newEnergy here, but it wouldn't do anything
+    {
+    	__m256 s = _mm256_set1_ps(sc::CELL_TICK_ENERGY_CONSUMPTION);
+    	__m256 m = _mm256_setzero_ps();
+    	__m256 t = _mm256_set1_ps(sc::CELL_TICK_ENERGY_DECAY_FACTOR);
+    
+    	cells[i].energy[0] = approachAVX2(s, m, t, cells[i].energy[0]);
+    	cells[i].energy[1] = approachAVX2(s, m, t, cells[i].energy[1]);
+    	cells[i].energy[2] = approachAVX2(s, m, t, cells[i].energy[2]);
+    	cells[i].energy[3] = approachAVX2(s, m, t, cells[i].energy[3]);
+    	
+    	cells[i].newEnergy[0] = cells[i].energy[0];
+    	cells[i].newEnergy[1] = cells[i].energy[1];
+    	cells[i].newEnergy[2] = cells[i].energy[2];
+    	cells[i].newEnergy[3] = cells[i].energy[3];
+  	}
+  	
+  	{
+    	__m256 s = _mm256_set1_ps(sc::SOIL_ENERGY_TICK_CHANGE_AMOUNT);
+    	__m256 m = _mm256_set1_ps(sc::NORMAL_SOIL_ENERGY_LEVEL);
+    	__m256 t = _mm256_set1_ps(sc::SOIL_ENERGY_TICK_DECAY_FACTOR);
+
+    	cells[i].soilEnergy[0] = approachAVX2(s, m, t, cells[i].soilEnergy[0]);
+    	cells[i].soilEnergy[1] = approachAVX2(s, m, t, cells[i].soilEnergy[1]);
+    	cells[i].soilEnergy[2] = approachAVX2(s, m, t, cells[i].soilEnergy[2]);
+    	cells[i].soilEnergy[3] = approachAVX2(s, m, t, cells[i].soilEnergy[3]);
+  	}
   }
+  
+  ADD_CHECK([this](){return verifyGridIntegrity();});
   
   for (int y = 0; y < sc::BLOCK_DIM.y; ++y) {
     for (int x = 0; x < sc::BLOCK_DIM.x; x += 32) {
@@ -277,46 +313,13 @@ void Block::step() {
   ADD_CHECK(verifyGridIntegrity());
 }
 
-static inline __m256 approachAVX2(__m256 s, __m256 m, __m256 t, __m256 x) {
-  // max(min(tx+s,m),tx-s)
-	
-	__m256 xMult = _mm256_mul_ps(x, t);
-  __m256 txPlusS = _mm256_add_ps(xMult, s);
-  __m256 txMinS = _mm256_sub_ps(xMult, s);
-  __m256 min = _mm256_min_ps(txPlusS, m);
-  return _mm256_max_ps(min, txMinS);
-}
-
 void Block::update32Cells(sf::Vector2i pos) {
   CellCluster &cluster = getCluster(pos);
 
   __m256i toUpdate = _mm256_cmpgt_epi8(cluster.type, cluster.updated);
 
-  {
-    __m256 s = _mm256_set1_ps(sc::SOIL_ENERGY_TICK_CHANGE_AMOUNT);
-    __m256 m = _mm256_set1_ps(sc::NORMAL_SOIL_ENERGY_LEVEL);
-    __m256 t = _mm256_set1_ps(sc::SOIL_ENERGY_TICK_DECAY_FACTOR);
-
-    cluster.soilEnergy[0] = approachAVX2(s, m, t, cluster.soilEnergy[0]);
-    cluster.soilEnergy[1] = approachAVX2(s, m, t, cluster.soilEnergy[1]);
-    cluster.soilEnergy[2] = approachAVX2(s, m, t, cluster.soilEnergy[2]);
-    cluster.soilEnergy[3] = approachAVX2(s, m, t, cluster.soilEnergy[3]);
-  }
-  ADD_CHECK([this](){return verifyGridIntegrity();});
-
   if (_mm256_testz_si256(toUpdate, toUpdate)) {
     return;
-  }
-  
-  {
-    __m256 s = _mm256_set1_ps(sc::CELL_TICK_ENERGY_CONSUMPTION);
-    __m256 m = _mm256_setzero_ps();
-    __m256 t = _mm256_set1_ps(sc::CELL_TICK_ENERGY_DECAY_FACTOR);
-    
-    cluster.newEnergy[0] = approachAVX2(s, m, t, cluster.newEnergy[0]);
-    cluster.newEnergy[1] = approachAVX2(s, m, t, cluster.newEnergy[1]);
-    cluster.newEnergy[2] = approachAVX2(s, m, t, cluster.newEnergy[2]);
-    cluster.newEnergy[3] = approachAVX2(s, m, t, cluster.newEnergy[3]);
   }
 
   int updateMask = _mm256_movemask_epi8(toUpdate);
@@ -552,7 +555,6 @@ void Block::updateSprout(sf::Vector2i pos) {
       (cellRightType && (currentGen.right && currentGen.right != SPROUT)) || cellRightType == BRANCH ||
       (cellLeftType && (currentGen.left && currentGen.left != SPROUT)) || cellLeftType == BRANCH) {
     cellNextGenGrid[sproutInd] = currentGen.nextGenFail;
-    cluster.lnewEnergy[pos.x % 32] = std::max(cluster.lnewEnergy[pos.x % 32] - energyExpended, 0.0f);
     return;
   }
 
