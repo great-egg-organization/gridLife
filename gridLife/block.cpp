@@ -980,7 +980,7 @@ void Block::render(sf::RenderTarget *target) {
       case BRANCH:
 				break;
       case SPROUT: {
-        float brightness = getCluster(pos).lEnergy[pos.x%32]*0.33f/sc::CELL_CREATE_COSTS[BRANCH];
+        float brightness = std::min(getCluster(pos).lEnergy[pos.x%32]*0.33f/sc::CELL_CREATE_COSTS[BRANCH], 1.0f);
         appendEllipse(vertices, sf::Vector2f(x, y), 0.5f, sf::Vector2f{1.f, 1.f}, 12, sf::Color(255, 255, 255, 255 * brightness));
         break;
       }

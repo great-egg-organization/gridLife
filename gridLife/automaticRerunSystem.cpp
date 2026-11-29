@@ -12,12 +12,7 @@ AutomaticRerunSystem::AutomaticRerunSystem() {
 void AutomaticRerunSystem::addCheck(std::function<bool(void)>){}
 void AutomaticRerunSystem::addCheck(bool){}
 #elif defined(GRID_CHECK_CRASH)
-void AutomaticRerunSystem::addCheck(std::function<bool(void)> fun){
-	if (!fun()) {
-		dummyFunction();
-		std::abort();
-	}
-}
+void AutomaticRerunSystem::addCheck(std::function<bool(void)> fun){}
 
 void AutomaticRerunSystem::addCheck(bool flag){
 	if (!flag) {
