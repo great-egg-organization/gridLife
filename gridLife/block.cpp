@@ -371,13 +371,6 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
   
   __m256i zeroEnergyDirs = _mm256_and_si256(_mm256_cmpeq_epi8(cells.energyDir, ZERO), updateMask);
   cells.energyDir = _mm256_blendv_epi8(cells.energyDir, cells.parent, zeroEnergyDirs);
-  int movedMaskNoEnergyDir = _mm256_movemask_epi8(_mm256_and_si256(updateMask, _mm256_cmpeq_epi8(cells.energyDir, ZERO)));
-  while (movedMaskNoEnergyDir) {
-    ADD_CHECK([&](){return verifyGridIntegrity();});
-    kill(pos + sf::Vector2i(__builtin_ctz(movedMaskNoEnergyDir), 0), NO_ENERGY_DIRECTION);
-    ADD_CHECK([&](){return verifyGridIntegrity();});
-    movedMaskNoEnergyDir &= movedMaskNoEnergyDir - 1;
-  }
 
   int redirectedMask = _mm256_movemask_epi8(_mm256_and_si256(zeroEnergyDirs, _mm256_cmpgt_epi8(cells.parent, ZERO)));
   while (redirectedMask) {
@@ -431,7 +424,7 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
 
   for (int i = 0; i < 4; ++i) {
     __m256 countFloat = _mm256_cvtepi32_ps(energyTransferCounts[i]);
-    __m256 transferableEnergy = _mm256_max_ps(_mm256_sub_ps(cells.energy[i], _mm256_set1_ps(sc::CELL_ENERGY_TRANSFER_BUFFER)), _mm256_setzero_ps());
+    __m256 transferableEnergy = _mm256_max_ps(_mm256_sub_ps(cells.newEnergy[i], _mm256_set1_ps(sc::CELL_ENERGY_TRANSFER_BUFFER)), _mm256_setzero_ps());
     __m256 energyTransferAmounts = _mm256_blendv_ps(_mm256_div_ps(transferableEnergy, countFloat), _mm256_setzero_ps(), _mm256_cmp_ps(countFloat, _mm256_setzero_ps(), _CMP_EQ_OS));
     cells.newEnergy[i] = _mm256_sub_ps(cells.newEnergy[i], _mm256_mul_ps(countFloat, energyTransferAmounts));
 
@@ -714,7 +707,7 @@ void Block::kill(sf::Vector2i pos, DeathCause cause) {
   	}
   	float avg = sum / 9;
   	for (const sf::Vector2i &o : surroundOffs) {
-    	sf::Vector2i _pos = pos + o;
+    	sf::Vector2i _pos = wrapToBlockDim(pos + o);
     	getCluster(_pos).lSoilOrganicMatter[_pos.x % 32] = avg;
   	}
 	}
