@@ -6,6 +6,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS true)
 
 option(interactive_sim "Build with gui" OFF)
 option(GRID_CHECK_CRASH "Make ADD_CHECK abort immediately when any check fires (debug builds)" OFF)
+option(collect_stats "Collect simulation statistics (exposed through Block::stats)" OFF)
 
 if (interactive_sim)
 	message("Building with gui!")
@@ -17,6 +18,11 @@ endif()
 if (GRID_CHECK_CRASH)
 	message("ADD_CHECKs crash immediately on failure!")
 	add_compile_definitions(GRID_CHECK_CRASH)
+endif()
+
+if (collect_stats)
+	message("Collecting statistics!")
+	add_compile_definitions(COLLECT_STATS)
 endif()
 
 set(CMAKE_CXX_FLAGS "-march=native -mtune=native -fno-omit-frame-pointer")
@@ -54,3 +60,4 @@ add_subdirectory("gridLife")
 
 unset(interactive_sim CACHE)
 unset(GRID_CHECK_CRASH CACHE)
+unset(collect_stats CACHE)

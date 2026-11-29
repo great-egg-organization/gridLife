@@ -260,6 +260,17 @@ static inline __m256 approachAVX2(__m256 s, __m256 m, __m256 t, __m256 x) {
   return _mm256_max_ps(min, txMinS);
 }
 
+#ifdef COLLECT_STATS
+static inline float hsum256_ps(__m256 v) {
+  __m128 lo = _mm256_castps256_ps128(v);
+  __m128 hi = _mm256_extractf128_ps(v, 1);
+  __m128 sum4 = _mm_add_ps(lo, hi);
+  __m128 sum2 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+  __m128 sum1 = _mm_add_ss(sum2, _mm_shuffle_ps(sum2, sum2, 1));
+  return _mm_cvtss_f32(sum1);
+}
+#endif
+
 void Block::step() {
   size_t elementCount = cells.size();
   CellCluster *data = cells.data();
@@ -270,12 +281,22 @@ void Block::step() {
     	__m256 s = _mm256_set1_ps(sc::CELL_TICK_ENERGY_CONSUMPTION);
     	__m256 m = _mm256_setzero_ps();
     	__m256 t = _mm256_set1_ps(sc::CELL_TICK_ENERGY_DECAY_FACTOR);
-    
+
+#ifdef COLLECT_STATS
+    	for (int j = 0; j < 4; ++j) {
+    	  stats.energyConsumed[METABOLISM] += hsum256_ps(cells[i].energy[j]);
+    	}
+#endif
     	cells[i].energy[0] = approachAVX2(s, m, t, cells[i].energy[0]);
     	cells[i].energy[1] = approachAVX2(s, m, t, cells[i].energy[1]);
     	cells[i].energy[2] = approachAVX2(s, m, t, cells[i].energy[2]);
     	cells[i].energy[3] = approachAVX2(s, m, t, cells[i].energy[3]);
-    	
+
+#ifdef COLLECT_STATS
+    	for (int j = 0; j < 4; ++j) {
+    	  stats.energyConsumed[METABOLISM] -= hsum256_ps(cells[i].energy[j]);
+    	}
+#endif
     	cells[i].newEnergy[0] = cells[i].energy[0];
     	cells[i].newEnergy[1] = cells[i].energy[1];
     	cells[i].newEnergy[2] = cells[i].energy[2];
@@ -350,7 +371,12 @@ void Block::update32Cells(sf::Vector2i pos) {
 
     while (doomedMask) {
       ADD_CHECK([&](){return verifyGridIntegrity();});
-      kill(pos + sf::Vector2i(__builtin_ctz(doomedMask) + 8 * i, 0));
+      int lane = __builtin_ctz(doomedMask) + 8 * i;
+      DeathCause cause = (movedMaskTTL & (1u << lane)) ? OLD_AGE
+                       : (movedMaskOM & (1u << lane)) ? LETHAL_ORGANIC_MATTER
+                       : (movedMaskSE & (1u << lane)) ? LETHAL_SOIL_ENERGY
+                       : NO_ENERGY;
+      kill(pos + sf::Vector2i(lane, 0), cause);
       ADD_CHECK([&](){return verifyGridIntegrity();});
       doomedMask &= doomedMask - 1;
     }
@@ -411,7 +437,7 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
   int movedMaskNoEnergyDir = _mm256_movemask_epi8(_mm256_and_si256(updateMask, _mm256_cmpeq_epi8(cells.energyDir, ZERO)));
   while (movedMaskNoEnergyDir) {
     ADD_CHECK([&](){return verifyGridIntegrity();});
-    kill(pos + sf::Vector2i(__builtin_ctz(movedMaskNoEnergyDir), 0));
+    kill(pos + sf::Vector2i(__builtin_ctz(movedMaskNoEnergyDir), 0), NO_ENERGY_DIRECTION);
     ADD_CHECK([&](){return verifyGridIntegrity();});
     movedMaskNoEnergyDir &= movedMaskNoEnergyDir - 1;
   }
@@ -560,19 +586,32 @@ void Block::updateSprout(sf::Vector2i pos) {
     return;
   }
 
+#ifdef COLLECT_STATS
+  stats.energyConsumed[SPROUT_GENOME_EXECUTION] += energyExpended;
+  stats.energyConsumed[CELL_CREATION] += creationCost;
+  ++stats.cellsProduced[BRANCH];
+  ++stats.cellsProduced[SPROUT];
+  if (currentGen.right) {
+    ++stats.cellsProduced[currentGen.right];
+  }
+  if (currentGen.left) {
+    ++stats.cellsProduced[currentGen.left];
+  }
+#endif
+
   if (cellForwardType) {
     ADD_CHECK([&](){return verifyGridIntegrity();});
-    kill(frontP);
+    kill(frontP, OVERGROWN);
     ADD_CHECK([&](){return verifyGridIntegrity();});
   }
   if (cellRightType && currentGen.right) {
     ADD_CHECK([&](){return verifyGridIntegrity();});
-    kill(rightP);
+    kill(rightP, OVERGROWN);
     ADD_CHECK([&](){return verifyGridIntegrity();});
   }
   if (cellLeftType && currentGen.left) {
     ADD_CHECK([&](){return verifyGridIntegrity();});
-    kill(leftP);
+    kill(leftP, OVERGROWN);
     ADD_CHECK([&](){return verifyGridIntegrity();});
   }
   
@@ -654,6 +693,9 @@ void Block::update32Leafs(sf::Vector2i pos, __m256i leafMask) {
     __m256 leafEnergyGen = _mm256_add_ps(leafEnergyGenA, _mm256_mul_ps(leafEnergyGenInc, cells.soilOrganicMatter[i]));
     __m256 leafEnergyGenMasked = _mm256_blendv_ps(_mm256_setzero_ps(), leafEnergyGen, _mm256_castsi256_ps(expandedMasks[i]));
     cells.newEnergy[i] = _mm256_add_ps(cells.newEnergy[i], leafEnergyGenMasked);
+#ifdef COLLECT_STATS
+    stats.energyGenerated[LEAF] += hsum256_ps(leafEnergyGenMasked);
+#endif
   }
 }
 
@@ -673,7 +715,11 @@ void Block::update32Roots(sf::Vector2i pos, __m256i rootMask) {
 
     cluster.soilOrganicMatter[i] = _mm256_sub_ps(cluster.soilOrganicMatter[i], depletionAmount);
 
-    cluster.newEnergy[i] = _mm256_add_ps(cluster.newEnergy[i], _mm256_mul_ps(efficiency, depletionAmount));
+    __m256 generatedEnergy = _mm256_mul_ps(efficiency, depletionAmount);
+    cluster.newEnergy[i] = _mm256_add_ps(cluster.newEnergy[i], generatedEnergy);
+#ifdef COLLECT_STATS
+    stats.energyGenerated[ROOT] += hsum256_ps(generatedEnergy);
+#endif
   }
 }
 
@@ -693,15 +739,23 @@ void Block::update32Antennas(sf::Vector2i pos, __m256i antennaMask) {
 
     cluster.soilEnergy[i] = _mm256_sub_ps(cluster.soilEnergy[i], depletionAmount);
 
-    cluster.newEnergy[i] = _mm256_add_ps(cluster.newEnergy[i], _mm256_mul_ps(efficiency, depletionAmount));
+    __m256 generatedEnergy = _mm256_mul_ps(efficiency, depletionAmount);
+    cluster.newEnergy[i] = _mm256_add_ps(cluster.newEnergy[i], generatedEnergy);
+#ifdef COLLECT_STATS
+    stats.energyGenerated[ANTENNA] += hsum256_ps(generatedEnergy);
+#endif
   }
 }
 
-void Block::kill(sf::Vector2i pos) {
+void Block::kill(sf::Vector2i pos, DeathCause cause) {
   CellType &selfType = ((CellType *)&getCluster(pos).type)[pos.x % 32];
   CellType persistentSelfType = selfType;
 
   assert(selfType);
+
+#ifdef COLLECT_STATS
+  ++stats.deaths[cause][persistentSelfType];
+#endif
 
   if (selfType == SPROUT && cellGenomeIdxGrid[pos.x + pos.y * sc::BLOCK_DIM.x] < genomes.size()) {
     --genomes[cellGenomeIdxGrid[pos.x+pos.y*sc::BLOCK_DIM.x]].ownerCount;
