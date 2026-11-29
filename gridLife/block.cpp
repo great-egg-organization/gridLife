@@ -308,10 +308,11 @@ void Block::update32Cells(sf::Vector2i pos) {
 
     while (doomedMask) {
       ADD_CHECK([&](){return verifyGridIntegrity();});
-      int lane = __builtin_ctz(doomedMask) + 8 * i;
-      DeathCause cause = (movedMaskTTL & (1u << lane)) ? OLD_AGE
-                       : (movedMaskOM & (1u << lane)) ? LETHAL_ORGANIC_MATTER
-                       : (movedMaskSE & (1u << lane)) ? LETHAL_SOIL_ENERGY
+      int laneBit = __builtin_ctz(doomedMask);
+      int lane = laneBit + 8 * i;
+      DeathCause cause = (movedMaskTTL & (1u << laneBit)) ? OLD_AGE
+                       : (movedMaskOM & (1u << laneBit)) ? LETHAL_ORGANIC_MATTER
+                       : (movedMaskSE & (1u << laneBit)) ? LETHAL_SOIL_ENERGY
                        : NO_ENERGY;
       kill(pos + sf::Vector2i(lane, 0), cause);
       ADD_CHECK([&](){return verifyGridIntegrity();});
@@ -424,7 +425,7 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
 
   for (int i = 0; i < 4; ++i) {
     __m256 countFloat = _mm256_cvtepi32_ps(energyTransferCounts[i]);
-    __m256 transferableEnergy = _mm256_max_ps(_mm256_sub_ps(cells.newEnergy[i], _mm256_set1_ps(sc::CELL_ENERGY_TRANSFER_BUFFER)), _mm256_setzero_ps());
+    __m256 transferableEnergy = _mm256_max_ps(_mm256_sub_ps(cells.energy[i], _mm256_set1_ps(sc::CELL_ENERGY_TRANSFER_BUFFER)), _mm256_setzero_ps());
     __m256 energyTransferAmounts = _mm256_blendv_ps(_mm256_div_ps(transferableEnergy, countFloat), _mm256_setzero_ps(), _mm256_cmp_ps(countFloat, _mm256_setzero_ps(), _CMP_EQ_OS));
     cells.newEnergy[i] = _mm256_sub_ps(cells.newEnergy[i], _mm256_mul_ps(countFloat, energyTransferAmounts));
 
@@ -622,6 +623,7 @@ void Block::update32Leafs(sf::Vector2i pos, __m256i leafMask) {
   for (int i = 0; i < 4; ++i) {
     __m256 leafEnergyGen = _mm256_add_ps(leafEnergyGenA, _mm256_mul_ps(leafEnergyGenInc, cells.soilOrganicMatter[i]));
     __m256 leafEnergyGenMasked = _mm256_blendv_ps(_mm256_setzero_ps(), leafEnergyGen, _mm256_castsi256_ps(expandedMasks[i]));
+    cells.energy[i] = _mm256_add_ps(cells.energy[i], leafEnergyGenMasked);
     cells.newEnergy[i] = _mm256_add_ps(cells.newEnergy[i], leafEnergyGenMasked);
 #ifdef COLLECT_STATS
     stats.energyGenerated[LEAF] += hsum256_ps(leafEnergyGenMasked);
@@ -646,6 +648,7 @@ void Block::update32Roots(sf::Vector2i pos, __m256i rootMask) {
     cluster.soilOrganicMatter[i] = _mm256_sub_ps(cluster.soilOrganicMatter[i], depletionAmount);
 
     __m256 generatedEnergy = _mm256_mul_ps(efficiency, depletionAmount);
+    cluster.energy[i] = _mm256_add_ps(cluster.energy[i], generatedEnergy);
     cluster.newEnergy[i] = _mm256_add_ps(cluster.newEnergy[i], generatedEnergy);
 #ifdef COLLECT_STATS
     stats.energyGenerated[ROOT] += hsum256_ps(generatedEnergy);
@@ -670,6 +673,7 @@ void Block::update32Antennas(sf::Vector2i pos, __m256i antennaMask) {
     cluster.soilEnergy[i] = _mm256_sub_ps(cluster.soilEnergy[i], depletionAmount);
 
     __m256 generatedEnergy = _mm256_mul_ps(efficiency, depletionAmount);
+    cluster.energy[i] = _mm256_add_ps(cluster.energy[i], generatedEnergy);
     cluster.newEnergy[i] = _mm256_add_ps(cluster.newEnergy[i], generatedEnergy);
 #ifdef COLLECT_STATS
     stats.energyGenerated[ANTENNA] += hsum256_ps(generatedEnergy);
