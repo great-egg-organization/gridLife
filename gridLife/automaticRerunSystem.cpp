@@ -1,5 +1,6 @@
 #include "automaticRerunSystem.h"
 #include <cassert>
+#include <cstdlib>
 #include <stdexcept>
 
 
@@ -10,6 +11,20 @@ AutomaticRerunSystem::AutomaticRerunSystem() {
 #ifdef NDEBUG
 void AutomaticRerunSystem::addCheck(std::function<bool(void)>){}
 void AutomaticRerunSystem::addCheck(bool){}
+#elif defined(GRID_CHECK_CRASH)
+void AutomaticRerunSystem::addCheck(std::function<bool(void)> fun){
+	if (!fun()) {
+		dummyFunction();
+		std::abort();
+	}
+}
+
+void AutomaticRerunSystem::addCheck(bool flag){
+	if (!flag) {
+		dummyFunction();
+		std::abort();
+	}
+}
 #else
 void AutomaticRerunSystem::addCheck(std::function<bool(void)> fun){
 	if (foundBug()){
@@ -50,7 +65,7 @@ void AutomaticRerunSystem::go(){
 	while (true) {step();}
 }
 
-#ifdef NDEBUG
+#if defined(NDEBUG) || defined(GRID_CHECK_CRASH)
 void AutomaticRerunSystem::step(){
 	simulator->step();
 }
