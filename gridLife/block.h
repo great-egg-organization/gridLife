@@ -15,11 +15,31 @@
 #include "sfmlProxyTypes.h"
 #include "statistics.h"
 
+enum class GrowDirection : char {
+  FORWARD = 0,
+  LEFT = 1,
+  RIGHT = 2,
+};
+
+// if soil energy, soil organic matter and self energy all lie within the respective ranges,
+// genome execution jumps to the response index (both on success and on failure of this gene)
+struct StimulusResponse {
+  float soilEnergyMin;
+  float soilEnergyMax;
+  float organicMatterMin;
+  float organicMatterMax;
+  float selfEnergyMin;
+  float selfEnergyMax;
+  int response;
+};
+
 struct Gen {
   CellType left;
   CellType right;
   int nextGenSuccess;
   int nextGenFail;
+  GrowDirection growDirection;
+  std::array<StimulusResponse, sc::GENOME_STIMULUS_RESPONSE_COUNT> stimulusResponses;
 };
 
 struct Genome {
