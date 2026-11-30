@@ -208,6 +208,12 @@ private:
   // redirectEnergyToParent walks through arbitrary clusters and cannot run concurrently
   // with cluster updates
   std::vector<std::vector<std::pair<sf::Vector2i, char>>> redirectQueues;
+#ifdef COLLECT_STATS
+  void sampleOrganismSizes();
+  std::vector<uint32_t> organismVisitStamp;
+  std::vector<uint32_t> organismStack;
+  uint32_t organismSampleGeneration = 0;
+#endif
   uint64_t nextPhase = 1;
   std::atomic<uint64_t> phaseTicket{0};
   std::atomic<uint32_t> workCursor{0};

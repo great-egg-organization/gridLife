@@ -1,6 +1,7 @@
 #ifdef COLLECT_STATS
 
 #include "statistics.h"
+#include "simConstants.h"
 #include <cassert>
 #include <sstream>
 
@@ -30,6 +31,19 @@ static std::string deathCauseToString(DeathCause d){
 	return "";
 }
 
+static std::string logHistogramToString(const LogHistogram &h){
+	std::stringstream result;
+	result << "  samples: " << h.count << ", sum: " << h.sum << ", average: " << (h.count ? (double)h.sum / h.count : 0.0) << ", max: " << h.max << "\n";
+	for (unsigned b = 0; b < STATS_HISTOGRAM_BUCKETS; ++b){
+		if (h.buckets[b]){
+			uint64_t lower = 1ull << b;
+			uint64_t upper = (b + 1 < STATS_HISTOGRAM_BUCKETS) ? ((1ull << (b + 1)) - 1) : ~uint64_t(0);
+			result << "  [" << lower << ", " << upper << "]: " << h.buckets[b] << "\n";
+		}
+	}
+	return result.str();
+}
+
 Statistics::operator std::string(){
 	std::stringstream result;
 	result << "energy generated:\n";
@@ -56,6 +70,12 @@ Statistics::operator std::string(){
 	for (CellType t=LEAF; t < CELL_TYPE_COUNT; t = (CellType)((unsigned char)t + 1)){
 		result << "  " << cellTypeToString(t) << ": " << cellsProduced[t] << "\n";
 	}
+	
+	result << "\norganism sizes (sampled every " << sc::STATS_SAMPLE_INTERVAL << " ticks):\n";
+	result << logHistogramToString(organismSizes);
+	
+	result << "\nredirectEnergyToParent chain lengths:\n";
+	result << logHistogramToString(redirectChainLengths);
 	
 	return result.str();
 }

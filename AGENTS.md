@@ -7,7 +7,7 @@ Global configuration can be found in the root folder while the gridLife subdirec
  - the premade BUILDDEBUG builds an app in Debug mode without a gui (does NOT require SFML); ADD_CHECKs use the usual binary search behaviour
  - the premade BUILDDEBUGCRASH builds an app in Debug mode without a gui (does NOT require SFML); ADD_CHECKs crash (abort) immediately when any check fires
  - output lands in out/[OS]/[BUILD_TYPE]/gridLife
- - if needed, cmake can be invoced manually with -DCMAKE_BUILD_TYPE:STRING=... to set build type and or -Dinteractive_sim:BOOL=true to enable the GUI and or -DGRID_CHECK_CRASH:BOOL=true to make ADD_CHECK crash immediately when any check fires and or -Dcollect_stats:BOOL=true to enable statistics collection (energy generation, energy consumption by cause, deaths by cause and cell type, produced cells by type; exposed through the public Block::stats member)
+ - if needed, cmake can be invoced manually with -DCMAKE_BUILD_TYPE:STRING=... to set build type and or -Dinteractive_sim:BOOL=true to enable the GUI and or -DGRID_CHECK_CRASH:BOOL=true to make ADD_CHECK crash immediately when any check fires and or -Dcollect_stats:BOOL=true to enable statistics collection (energy generation, energy consumption by cause, deaths by cause and cell type, produced cells by type, redirectEnergyToParent chain lengths, and organism (connected cell graph) size samples taken every sc::STATS_SAMPLE_INTERVAL ticks, both as log2-bucketed histograms; exposed through the public Block::stats member)
  
 # Tests
 There shall never be tests in this repository. Checks of program validity shall be added through ADD_CHECK(lambda_that_turns_void_into_bool) or ADD_CHECK(bool).
