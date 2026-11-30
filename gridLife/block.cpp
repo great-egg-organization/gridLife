@@ -520,6 +520,12 @@ void Block::step() {
   
   drainRedirects();
   
+#ifdef COLLECT_STATS
+  if (tickCounter % sc::STATS_SAMPLE_INTERVAL == 0) {
+    sampleOrganismSizes();
+  }
+#endif
+  
   ADD_CHECK(verifyGridIntegrity());
 }
 
@@ -1045,6 +1051,7 @@ void Block::kill(sf::Vector2i pos, DeathCause cause) {
 void Block::redirectEnergyToParent(sf::Vector2i pos, char parent){
   size_t counter = 0; // also guards against hangs on corrupted chains in release builds
   while (parent) {
+		++counter;
     pos = wrapToBlockDim(pos + offsetFromBitmask(parent));
 		char& energyDir = getCluster(pos).lEnergyDir[pos.x%32];
 		energyDir &= ~oppositeDirectionBitmask(parent);
@@ -1055,13 +1062,73 @@ void Block::redirectEnergyToParent(sf::Vector2i pos, char parent){
 		else {
 		  break;
 		}
-		++counter;
 		ADD_CHECK(counter < sc::BLOCK_CELL_COUNT);
 		if (counter >= sc::BLOCK_CELL_COUNT) {
 		  break;
 		}
   }
+#ifdef COLLECT_STATS
+  stats.redirectChainLengths.record(counter);
+#endif
 }
+
+#ifdef COLLECT_STATS
+void Block::sampleOrganismSizes() {
+  if (organismVisitStamp.size() != sc::BLOCK_CELL_COUNT) {
+    organismVisitStamp.assign(sc::BLOCK_CELL_COUNT, 0);
+  }
+  uint32_t generation = ++organismSampleGeneration;
+  organismStack.clear();
+  
+  constexpr std::array<std::pair<char, sf::Vector2i>, 4> directions = {{
+    {sc::ABOVEBIT, sf::Vector2i{0, 1}},
+    {sc::BELOWBIT, sf::Vector2i{0, -1}},
+    {sc::LEFTBIT, sf::Vector2i{-1, 0}},
+    {sc::RIGHTBIT, sf::Vector2i{1, 0}},
+  }};
+  
+  for (uint32_t start = 0; start < sc::BLOCK_CELL_COUNT; ++start) {
+    if (organismVisitStamp[start] == generation) {
+      continue;
+    }
+    organismVisitStamp[start] = generation;
+    sf::Vector2i startPos{(int)(start % sc::BLOCK_DIM.x), (int)(start / sc::BLOCK_DIM.x)};
+    if (!getCluster(startPos).lType[startPos.x % 32]) {
+      continue;
+    }
+    organismStack.push_back(start);
+    uint64_t organismSize = 0;
+    while (!organismStack.empty()) {
+      uint32_t idx = organismStack.back();
+      organismStack.pop_back();
+      ++organismSize;
+      sf::Vector2i pos{(int)(idx % sc::BLOCK_DIM.x), (int)(idx / sc::BLOCK_DIM.x)};
+      CellCluster &cluster = getCluster(pos);
+      size_t i = pos.x % 32;
+      for (const auto &[bit, offset] : directions) {
+        sf::Vector2i nPos = wrapToBlockDim(pos + offset);
+        CellCluster &nCluster = getCluster(nPos);
+        size_t ni = nPos.x % 32;
+        if (!nCluster.lType[ni]) {
+          continue;
+        }
+        char backBit = oppositeDirectionBitmask(bit);
+        if (cluster.lParent[i] == bit ||
+            (cluster.lEnergyDir[i] & bit) ||
+            nCluster.lParent[ni] == backBit ||
+            (nCluster.lEnergyDir[ni] & backBit)) {
+          uint32_t nIdx = uint32_t(nPos.x + nPos.y * sc::BLOCK_DIM.x);
+          if (organismVisitStamp[nIdx] != generation) {
+            organismVisitStamp[nIdx] = generation;
+            organismStack.push_back(nIdx);
+          }
+        }
+      }
+    }
+    stats.organismSizes.record(organismSize);
+  }
+}
+#endif
 
 bool Block::verifyGridIntegrity() const {
   constexpr char DIR_BITS = sc::ABOVEBIT | sc::BELOWBIT | sc::LEFTBIT | sc::RIGHTBIT;
