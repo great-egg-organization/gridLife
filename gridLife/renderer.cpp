@@ -1,5 +1,6 @@
 #include "renderer.h"
 #include "simConstants.h"
+#include <cmath>
 
 #ifdef INTERACTIVE_SIM
 
@@ -26,41 +27,75 @@ static void appendEllipse(sf::VertexArray &vertices, sf::Vector2f position, floa
   }
 }
 
+static sf::Color simplifiedCellColor(CellType type, float energy) {
+  switch (type) {
+  case LEAF:
+    return sf::Color::Green;
+  case BRANCH: {
+    float intensity = energy * 20.0f + 20.0f;
+    return sf::Color(intensity, intensity, intensity);
+  }
+  case SPROUT: {
+    float brightness = std::min(energy * 0.01f, 1.0f);
+    return sf::Color(255, 255, 255, 255 * brightness);
+  }
+  case ROOT:
+    return sf::Color(0x8c, 0x5b, 0x32);
+  case ANTENNA:
+    return sf::Color::Blue;
+  default:
+    return sf::Color::Transparent;
+  }
+}
+
 void Renderer::render(const Block &block, sf::RenderTarget *target) {
   sf::VertexArray vertices(sf::PrimitiveType::Triangles);
   sf::FloatRect viewRect = sf::FloatRect(target->getView().getCenter() - 0.5f * target->getView().getSize(), target->getView().getSize());
-  sf::IntRect relevantCells;
-  relevantCells.position = sf::Vector2i{std::max(0, (int)(viewRect.position.x - 1)), std::max(0, (int)(viewRect.position.y - 1))};
-  relevantCells.size = sf::Vector2i{
-		std::min(sc::BLOCK_DIM.x - relevantCells.position.x,(int)(viewRect.position.x + viewRect.size.x + 1)),
-		std::min((int)sc::BLOCK_DIM.y - relevantCells.position.y, (int)(viewRect.position.y + viewRect.size.y + 1))
-	};
 
-	for (int x = relevantCells.position.x; x < relevantCells.position.x + relevantCells.size.x; ++x) {
-    for (int y = relevantCells.position.y; y < relevantCells.position.y + relevantCells.size.y; ++y) {
-    	sf::Vector2i pos{x, y};
-      float soilEnergy = block.getCluster(pos).lSoilEnergy[pos.x % 32];
-      float soilOrganicMatter = block.getCluster(pos).lSoilOrganicMatter[pos.x % 32];
+  sf::Vector2i minCell{std::max(0, (int)std::floor(viewRect.position.x) - 1),
+                       std::max(0, (int)std::floor(viewRect.position.y) - 1)};
+  sf::Vector2i maxCell{std::min(sc::BLOCK_DIM.x, (int)std::ceil(viewRect.position.x + viewRect.size.x) + 1),
+                       std::min(sc::BLOCK_DIM.y, (int)std::ceil(viewRect.position.y + viewRect.size.y) + 1)};
+
+  int step = std::max(1, (int)std::ceil(std::max(viewRect.size.x / (float)target->getSize().x,
+                                                 viewRect.size.y / (float)target->getSize().y)));
+
+  for (int x = minCell.x; x < maxCell.x; x += step) {
+    float width = (float)std::min(step, maxCell.x - x);
+    for (int y = minCell.y; y < maxCell.y; y += step) {
+      float height = (float)std::min(step, maxCell.y - y);
+      sf::Vector2i pos{x, y};
+      const CellCluster &cluster = block.getCluster(pos);
+      float soilEnergy = cluster.lSoilEnergy[x % 32];
+      float soilOrganicMatter = cluster.lSoilOrganicMatter[x % 32];
       std::uint8_t soilEnergyLevel = (std::uint8_t)(255.0f * std::clamp((soilEnergy - sc::NORMAL_SOIL_ENERGY_LEVEL) / (sc::LETHAL_SOIL_ENERGY - sc::NORMAL_SOIL_ENERGY_LEVEL), 0.0f, 1.0f));
       std::uint8_t organicMatterLevel = (std::uint8_t)(255.0f * std::min(soilOrganicMatter / sc::LETHAL_ORGANIC_MATTER, 1.0f));
-      appendRectangle(vertices, sf::Vector2f((float)x, (float)y), sf::Vector2f(1.f, 1.f), sf::Color(organicMatterLevel, soilEnergyLevel, 0));
+      appendRectangle(vertices, sf::Vector2f((float)x, (float)y), sf::Vector2f(width, height), sf::Color(organicMatterLevel, soilEnergyLevel, 0));
     }
-	}
+  }
 
-  for (int x = relevantCells.position.x; x < relevantCells.position.x + relevantCells.size.x; ++x) {
-    for (int y = relevantCells.position.y; y < relevantCells.position.y + relevantCells.size.y; ++y) {
+  for (int x = minCell.x; x < maxCell.x; ++x) {
+    for (int y = minCell.y; y < maxCell.y; ++y) {
       sf::Vector2i pos{x, y};
-      const CellType &type = block.getCluster(pos).lType[pos.x % 32];
+      const CellCluster &cluster = block.getCluster(pos);
+      int cellIdx = x % 32;
+      const CellType &type = cluster.lType[cellIdx];
 
       if (!type) {
         continue;
       }
 
-      float intensity = block.getCluster(pos).lEnergy[pos.x%32] * 20.0f + 20.0f;
-      sf::Color branchColor(intensity, intensity, intensity);
+      float energy = cluster.lEnergy[cellIdx];
+
+      if (step > 1) {
+        appendRectangle(vertices, sf::Vector2f((float)x, (float)y), sf::Vector2f(1.f, 1.f), simplifiedCellColor(type, energy));
+        continue;
+      }
+
+      sf::Color branchColor(energy * 20.0f + 20.0f, energy * 20.0f + 20.0f, energy * 20.0f + 20.0f);
 
       for (int i = 0; i < 4; ++i) {
-        if (((const char *)&block.getCluster(pos).energyDir)[pos.x % 32] & (1 << i)) {
+        if (((const char *)&cluster.energyDir)[cellIdx] & (1 << i)) {
           constexpr float CONNECTION_THICKNESS = 0.7f;
           sf::Vector2f ctp(x + 0.5f, y + 0.5f);
           sf::Vector2f off = (sf::Vector2f)offsetFromBitmask(1 << i);
@@ -76,7 +111,7 @@ void Renderer::render(const Block &block, sf::RenderTarget *target) {
       case NONE:
         break;
       case LEAF: {
-        sf::Vector2f off = (sf::Vector2f)offsetFromBitmask(std::max<char>(((const char *)&block.getCluster(pos).parent)[pos.x % 32], 1));
+        sf::Vector2f off = (sf::Vector2f)offsetFromBitmask(std::max<char>(((const char *)&cluster.parent)[cellIdx], 1));
         sf::Vector2f tmp{std::abs(off.x) * 0.5f, std::abs(off.y) * 0.5f};
         sf::Vector2f leafPos = sf::Vector2f{(float)x, (float)y} + sf::Vector2f{std::abs(tmp.perpendicular().x), std::abs(tmp.perpendicular().y)} * 0.5f;
         appendEllipse(vertices, leafPos, 0.5f, tmp + sf::Vector2f{0.5f, 0.5f}, 12, sf::Color::Green);
@@ -85,7 +120,7 @@ void Renderer::render(const Block &block, sf::RenderTarget *target) {
       case BRANCH:
 				break;
       case SPROUT: {
-        float brightness = std::min(block.getCluster(pos).lEnergy[pos.x%32]*0.01f, 1.0f);
+        float brightness = std::min(energy * 0.01f, 1.0f);
         appendEllipse(vertices, sf::Vector2f(x, y), 0.5f, sf::Vector2f{1.f, 1.f}, 12, sf::Color(255, 255, 255, 255 * brightness));
         break;
       }
