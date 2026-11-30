@@ -185,12 +185,9 @@ private:
   static constexpr size_t CLUSTER_COUNT = sc::BLOCK_CELL_COUNT / 32;
   static constexpr uint32_t CLUSTER_COLS = uint32_t(sc::BLOCK_DIM.x / 32);
   static constexpr uint32_t CLUSTER_ROWS = uint32_t(sc::BLOCK_DIM.y);
-  // cells are updated in PHASE_COUNT passes; within one pass the updated clusters lie on a
-  // 5x5 lattice so that no two concurrently processed clusters have overlapping write sets
-  // (each update touches its own cluster, a 3x3 cluster neighbourhood around sprout targets
-  // and the newEnergy of the 4 adjacent clusters)
-  static constexpr uint32_t PHASE_COUNT = 25;
-  static constexpr uint64_t PHASES_PER_TICK = PHASE_COUNT + 1;
+  static constexpr uint32_t PROCESS_SEGMENT_HEIGHT = sc::BLOCK_DIM.y / 256;
+  static constexpr uint32_t PROCESS_SEGMENT_COUNT = CLUSTER_ROWS / PROCESS_SEGMENT_HEIGHT;
+  static constexpr uint64_t PHASES_PER_TICK = 3; // odd/even coloums, metabolize
   static constexpr uint64_t PHASE_STOP = ~uint64_t(0);
 
   std::array<CellCluster, CLUSTER_COUNT> cells;
@@ -202,8 +199,8 @@ private:
   uint64_t tickCounter = 0;
   // empty clusters are excluded from all per-tick work; soil energy of inactive clusters is
   // caught up lazily via soilCatchUp when a cluster is reactivated
-  std::vector<std::atomic<uint8_t>> clusterActive;
-  std::vector<uint32_t> clusterLastActiveTick;
+  std::array<std::atomic<uint8_t>, CLUSTER_COUNT> clusterActive;
+  std::array<uint32_t, CLUSTER_COUNT> clusterLastActiveTick;
 
   unsigned threadCount = 1;
   std::vector<std::thread> workers;

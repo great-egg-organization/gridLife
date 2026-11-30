@@ -205,7 +205,7 @@ static std::ranlux48 &threadRng() {
 }
 #endif
 
-Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(rerunSys), clusterActive(CLUSTER_COUNT), clusterLastActiveTick(CLUSTER_COUNT, 0), redirectQueues() {
+Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(rerunSys), redirectQueues() {
   {
     uintptr_t addr = reinterpret_cast<uintptr_t>(this);
     uintptr_t aligned = (addr + 4095) & ~uintptr_t(4095);
@@ -213,6 +213,7 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
   }
   memset(cells.data(), 0, cells.size() * sizeof(cells[0]));
   memset(cellGenomeSlots.data(), 0, cellGenomeSlots.size() * sizeof(cellGenomeSlots[0]));
+  memset(clusterLastActiveTick.data(), 0, clusterLastActiveTick.size());
   
   for (size_t i = 0; i < CLUSTER_COUNT; ++i) {
     clusterActive[i].store(0, std::memory_order_relaxed);
@@ -225,13 +226,12 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
     madvise((void *)aligned, genomes.capacity() * sizeof(Genome) - (aligned - addr), MADV_HUGEPAGE);
   }
   int ind = 0;
-  for (int x=4; x < sc::BLOCK_DIM.x; x+=8){
-    for (int y=4; y < sc::BLOCK_DIM.y; y+=8){
-      Genome sampleGenome;
+  for (int x=8; x < sc::BLOCK_DIM.x; x+=16){
+    for (int y=8; y < sc::BLOCK_DIM.y; y+=16){
+      genomes.emplace_back();
   		for (int i=0; i < sc::GENOME_SIZE; ++i){
-      		randomizeGene(sampleGenome.genes[i], randomState);
+      		randomizeGene(genomes.back().genes[i], randomState);
   		}
-  		      genomes.emplace_back(std::move(sampleGenome));
      
       sf::Vector2i pos{x,y};
       cellGenomeSlots[x + sc::BLOCK_DIM.x*y] = {uint32_t(ind), 0u};
@@ -252,7 +252,7 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
         int distX = x + i - sc::BLOCK_DIM.x/2;
         int distY = y - sc::BLOCK_DIM.y/2;
         float dist = std::sqrtf(distX*distX + distY*distY);
-        cluster.lSoilOrganicMatter[i] = std::max(sc::LETHAL_SOIL_ENERGY - 7*dist, 100.0f);
+        cluster.lSoilOrganicMatter[i] = std::max(sc::LETHAL_SOIL_ENERGY - 4*dist, 100.0f);
       }
     }
   }
@@ -441,24 +441,21 @@ void Block::executePhase(uint64_t phase) {
     return;
   }
   
-  uint32_t py = (kind - 1) / 5;
-  uint32_t px = (kind - 1) % 5;
-  uint32_t rowCount = (CLUSTER_ROWS - py + 4) / 5;
-  
   for (;;) {
     uint32_t k = workCursor.fetch_add(1, std::memory_order_relaxed);
-    if (k >= rowCount) {
+    if (k >= PROCESS_SEGMENT_COUNT/2) {
       break;
     }
-    uint32_t cy = py + 5 * k;
-    uint32_t activeList[CLUSTER_COLS / 5 + 1];
+    uint32_t pyFirstCluster = (kind-1+2*k)*PROCESS_SEGMENT_HEIGHT;
+		uint32_t pyLastCluster = pyFirstCluster + PROCESS_SEGMENT_HEIGHT;
+		uint32_t firstClusterIndex = pyFirstCluster*CLUSTER_COLS;
+		uint32_t lastClusterIndex = pyLastCluster*CLUSTER_COLS+CLUSTER_COLS-1;
+    uint32_t activeList[PROCESS_SEGMENT_HEIGHT*CLUSTER_COLS];
     uint32_t nActive = 0;
-    for (uint32_t cx = px; cx < CLUSTER_COLS; cx += 5) {
-      size_t clusterIdx = cx + cy * CLUSTER_COLS;
+    for (uint32_t clusterIdx=firstClusterIndex; clusterIdx<lastClusterIndex; ++clusterIdx) {
       if (!clusterActive[clusterIdx].load(std::memory_order_relaxed)) {
         continue;
       }
-      prefetchClusterData(clusterIdx);
       activeList[nActive++] = uint32_t(clusterIdx);
       prefetchClusterData(clusterIdx);
     }
