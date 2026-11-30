@@ -3,8 +3,12 @@
 #include "simConstants.h"
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <immintrin.h>
 #include <random>
+#include <utility>
+#include <thread>
+#include <vector>
 #include <cassert>
 #ifdef INTERACTIVE_SIM
 #include <SFML/Graphics.hpp>
@@ -43,14 +47,14 @@ struct Gen {
 };
 
 struct Genome {
-  std::atomic_uint ownerCount = 1;
   std::array<Gen, sc::GENOME_SIZE> genes;
-  
-  Genome() = default;
-  Genome(Genome&);
-  Genome& operator=(Genome&);
-  Genome(Genome&&);
-  Genome& operator=(Genome&&);
+};
+
+// per-cell genome state packed into 8 bytes so the whole grid state fits in one
+// sequential array instead of two separate 4-byte-per-cell arrays
+struct GenomeSlot {
+  uint32_t genomeIdx;
+  uint32_t nextGen;
 };
 
 // 32 cells
@@ -155,7 +159,6 @@ constexpr char bitmaskFromOffset(sf::Vector2i offset) {
 	return 0;
 }
 
-bool mutateGenome(Gen* first, Gen* last, std::ranlux48 &);
 sf::Vector2i wrapToBlockDim(sf::Vector2i);
 
 struct AutomaticRerunSystem;
@@ -163,6 +166,7 @@ struct AutomaticRerunSystem;
 struct Block {
 public:
   Block(AutomaticRerunSystem*);
+  ~Block();
 
   void step();
 
@@ -178,21 +182,60 @@ public:
 #endif
 
 private:
-  std::array<CellCluster, sc::BLOCK_CELL_COUNT / 32> cells;
+  static constexpr size_t CLUSTER_COUNT = sc::BLOCK_CELL_COUNT / 32;
+  static constexpr uint32_t CLUSTER_COLS = uint32_t(sc::BLOCK_DIM.x / 32);
+  static constexpr uint32_t CLUSTER_ROWS = uint32_t(sc::BLOCK_DIM.y);
+  // cells are updated in PHASE_COUNT passes; within one pass the updated clusters lie on a
+  // 5x5 lattice so that no two concurrently processed clusters have overlapping write sets
+  // (each update touches its own cluster, a 3x3 cluster neighbourhood around sprout targets
+  // and the newEnergy of the 4 adjacent clusters)
+  static constexpr uint32_t PHASE_COUNT = 25;
+  static constexpr uint64_t PHASES_PER_TICK = PHASE_COUNT + 1;
+  static constexpr uint64_t PHASE_STOP = ~uint64_t(0);
+
+  std::array<CellCluster, CLUSTER_COUNT> cells;
   std::ranlux48 randomState;
   AutomaticRerunSystem* autoRerunSys;
-  std::array<uint, sc::BLOCK_CELL_COUNT> cellNextGenGrid;
-  std::array<uint, sc::BLOCK_CELL_COUNT> cellGenomeIdxGrid;
+  std::array<GenomeSlot, sc::BLOCK_CELL_COUNT> cellGenomeSlots;
   std::vector<Genome> genomes;
+
+  uint64_t tickCounter = 0;
+  // empty clusters are excluded from all per-tick work; soil energy of inactive clusters is
+  // caught up lazily via soilCatchUp when a cluster is reactivated
+  std::vector<std::atomic<uint8_t>> clusterActive;
+  std::vector<uint32_t> clusterLastActiveTick;
+
+  unsigned threadCount = 1;
+  std::vector<std::thread> workers;
+  // sprout deaths defer the energy redirect to the end of the tick, because
+  // redirectEnergyToParent walks through arbitrary clusters and cannot run concurrently
+  // with cluster updates
+  std::vector<std::vector<std::pair<sf::Vector2i, char>>> redirectQueues;
+  uint64_t nextPhase = 1;
+  std::atomic<uint64_t> phaseTicket{0};
+  std::atomic<uint32_t> workCursor{0};
+  std::atomic<uint32_t> barrierArrived{0};
+  std::atomic<uint64_t> barrierGeneration{0};
 
   void update32Cells(sf::Vector2i first);
 
   void do32CellEnergyTransfers(sf::Vector2i first, __m256i updateMask);
 
   void updateSprout(sf::Vector2i pos);
+  void prefetchSproutGenome(sf::Vector2i pos);
   void update32Leafs(sf::Vector2i first, __m256i leafMask);
   void update32Roots(sf::Vector2i first, __m256i rootMask);
   void update32Antennas(sf::Vector2i first, __m256i antennaMask);
   
   void redirectEnergyToParent(sf::Vector2i pos, char parent);
+  void drainRedirects();
+
+  void metabolizeCluster(size_t clusterIdx);
+  void reactivateCluster(size_t clusterIdx);
+  void activateCellTarget(sf::Vector2i pos);
+  void executePhase(uint64_t phase);
+  void prefetchClusterData(size_t clusterIdx);
+  void runPhase(uint64_t phase);
+  void barrierWait();
+  void workerLoop();
 };

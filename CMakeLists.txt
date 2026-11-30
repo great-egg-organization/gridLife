@@ -43,6 +43,7 @@ if (collect_stats)
 endif()
 
 set(CMAKE_CXX_FLAGS "-march=native -mtune=native -fno-omit-frame-pointer")
+set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O3 -g -DNDEBUG")
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 

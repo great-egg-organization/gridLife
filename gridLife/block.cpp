@@ -10,26 +10,37 @@
 #include <memory.h>
 #include <random>
 #include <stack>
+#include <fstream>
+#include <cstdlib>
+#include <sys/mman.h>
 
-
-Genome::Genome(Genome& g){
-  ownerCount = +g.ownerCount;
-  memcpy(genes.data(), g.genes.data(), genes.size()*sizeof(Gen));
-}
-
-Genome& Genome::operator=(Genome& other){
-  new(this) Genome(other);
-  return *this;
-}
-
-Genome::Genome(Genome&& g){
-  ownerCount = +g.ownerCount;
-  genes = std::move(g.genes);
-}
-
-Genome& Genome::operator=(Genome&& other){
-  new(this) Genome(other);
-  return *this;
+static unsigned effectiveThreadCount() {
+  unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+  {
+    std::ifstream v2("/sys/fs/cgroup/cpu.max");
+    std::string quotaStr;
+    if (v2 >> quotaStr) {
+      if (quotaStr != "max") {
+        long period = 100000;
+        v2 >> period;
+        long quota = std::atol(quotaStr.c_str());
+        if (quota > 0 && period > 0) {
+          return std::max(1u, unsigned((quota + period - 1) / period));
+        }
+      }
+      return hw;
+    }
+  }
+  {
+    std::ifstream quotaFile("/sys/fs/cgroup/cpu/cpu.cfs_quota_us");
+    std::ifstream periodFile("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+    long quota = 0;
+    long period = 0;
+    if ((quotaFile >> quota) && (periodFile >> period) && quota > 0 && period > 0) {
+      return std::max(1u, unsigned((quota + period - 1) / period));
+    }
+  }
+  return hw;
 }
 
 // Assuming 'src_256' contains 32 unsigned 8-bit integers
@@ -96,22 +107,24 @@ static void randomizeGene(Gen &gene, std::ranlux48 &engine) {
   }
 }
 
-bool mutateGenome(Gen* first, Gen* last, std::ranlux48 &engine) {
-  assert(__builtin_popcount(last - first) < 2);
-  
+// walks the mutation recursion once; randomizes only the genes that get mutated and records
+// them so the caller can decide whether the (large) genome copy is worth making
+static bool computeMutations(std::ranlux48 &engine, std::pair<int, Gen> *out, size_t &outSize) {
   constexpr int MASK = (1 << sc::MUTATION_RATE_PER_LEVEL_DENOMINATOR_LENGTH) - 1;
   
   bool anyMutation = false;
+  outSize = 0;
   int bitsLeft = 0;
   size_t randomBitstring = 0;
-  ptrdiff_t currentJumpDist = last - first;
-  Gen* currentLeftBound = first;
+  ptrdiff_t currentJumpDist = sc::GENOME_SIZE;
+  ptrdiff_t currentLeftBound = 0;
   std::stack<char> pseudoCallstack;
   pseudoCallstack.push(false);
-  while (currentLeftBound < last){
+  while (currentLeftBound < (ptrdiff_t)sc::GENOME_SIZE){
     if (currentJumpDist == 1){
-      randomizeGene(*currentLeftBound, engine);
-      
+      randomizeGene(out[outSize].second, engine);
+      out[outSize].first = (int)currentLeftBound;
+      ++outSize;
       anyMutation = true;
       ++currentLeftBound;
       
@@ -120,7 +133,7 @@ bool mutateGenome(Gen* first, Gen* last, std::ranlux48 &engine) {
 		    pseudoCallstack.pop();
 		  }
 		  if (pseudoCallstack.empty()){
-		    assert(currentLeftBound == last);
+		    assert(currentLeftBound == (ptrdiff_t)sc::GENOME_SIZE);
 		    break;
 		  }
 		  pseudoCallstack.pop();
@@ -147,7 +160,7 @@ bool mutateGenome(Gen* first, Gen* last, std::ranlux48 &engine) {
 		    pseudoCallstack.pop();
 		  }
 		  if (pseudoCallstack.empty()){
-		    assert(currentLeftBound == last);
+		    assert(currentLeftBound == (ptrdiff_t)sc::GENOME_SIZE);
 		    break;
 		  }
 		  pseudoCallstack.pop();
@@ -159,19 +172,58 @@ bool mutateGenome(Gen* first, Gen* last, std::ranlux48 &engine) {
 }
 
 sf::Vector2i wrapToBlockDim(sf::Vector2i vec){
-  vec.x += sc::BLOCK_DIM.x;
-  vec.x %= sc::BLOCK_DIM.x;
-  vec.y += sc::BLOCK_DIM.y;
-  vec.y %= sc::BLOCK_DIM.y;
+  if constexpr ((sc::BLOCK_DIM.x & (sc::BLOCK_DIM.x - 1)) == 0) {
+    vec.x &= sc::BLOCK_DIM.x - 1;
+  } else {
+    vec.x += sc::BLOCK_DIM.x;
+    vec.x %= sc::BLOCK_DIM.x;
+  }
+  if constexpr ((sc::BLOCK_DIM.y & (sc::BLOCK_DIM.y - 1)) == 0) {
+    vec.y &= sc::BLOCK_DIM.y - 1;
+  } else {
+    vec.y += sc::BLOCK_DIM.y;
+    vec.y %= sc::BLOCK_DIM.y;
+  }
   
   return vec;
 }
 
-Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(rerunSys) {
+#ifdef NDEBUG
+static std::atomic<unsigned> rngSeedCounter{1};
+#endif
+
+static thread_local uint32_t threadLocalWorkerIndex = 0;
+#ifdef NDEBUG
+static std::ranlux48 &threadRng() {
+  static thread_local std::ranlux48 rng{rngSeedCounter.fetch_add(1)};
+  return rng;
+}
+#else
+static std::ranlux48 &threadRng() {
+  static thread_local std::ranlux48 rng{1};
+  return rng;
+}
+#endif
+
+Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(rerunSys), clusterActive(CLUSTER_COUNT), clusterLastActiveTick(CLUSTER_COUNT, 0), redirectQueues() {
+  {
+    uintptr_t addr = reinterpret_cast<uintptr_t>(this);
+    uintptr_t aligned = (addr + 4095) & ~uintptr_t(4095);
+    madvise((void *)aligned, sizeof(Block) - (aligned - addr), MADV_HUGEPAGE);
+  }
   memset(cells.data(), 0, cells.size() * sizeof(cells[0]));
-  memset(cellNextGenGrid.data(), 0, cellNextGenGrid.size() * sizeof(cellNextGenGrid[0]));
-  memset(cellGenomeIdxGrid.data(), 0, cellGenomeIdxGrid.size() * sizeof(cellGenomeIdxGrid[0]));
+  memset(cellGenomeSlots.data(), 0, cellGenomeSlots.size() * sizeof(cellGenomeSlots[0]));
   
+  for (size_t i = 0; i < CLUSTER_COUNT; ++i) {
+    clusterActive[i].store(0, std::memory_order_relaxed);
+  }
+  
+  genomes.reserve((sc::BLOCK_DIM.x / 8) * (sc::BLOCK_DIM.y / 8));
+  {
+    uintptr_t addr = reinterpret_cast<uintptr_t>(genomes.data());
+    uintptr_t aligned = (addr + 4095) & ~uintptr_t(4095);
+    madvise((void *)aligned, genomes.capacity() * sizeof(Genome) - (aligned - addr), MADV_HUGEPAGE);
+  }
   int ind = 0;
   for (int x=4; x < sc::BLOCK_DIM.x; x+=8){
     for (int y=4; y < sc::BLOCK_DIM.y; y+=8){
@@ -179,15 +231,17 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
   		for (int i=0; i < sc::GENOME_SIZE; ++i){
       		randomizeGene(sampleGenome.genes[i], randomState);
   		}
-  		genomes.emplace_back(std::move(sampleGenome));
+  		      genomes.emplace_back(std::move(sampleGenome));
      
       sf::Vector2i pos{x,y};
-      cellGenomeIdxGrid[x + sc::BLOCK_DIM.x*y] = ind;
+      cellGenomeSlots[x + sc::BLOCK_DIM.x*y] = {uint32_t(ind), 0u};
       ++ind;
       CellCluster& cluster = getCluster(pos);
   		cluster.lType[pos.x%32] = SPROUT;
   		cluster.lEnergy[pos.x%32] = 10000.0f;
+  		cluster.lnewEnergy[pos.x%32] = 10000.0f;
   		cluster.lTimeToLive[pos.x%32] = sc::MAX_CELL_LIFETIME;
+      clusterActive[(pos.x + pos.y * sc::BLOCK_DIM.x) / 32].store(1, std::memory_order_relaxed);
     }
   }
   
@@ -200,6 +254,34 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
         float dist = std::sqrtf(distX*distX + distY*distY);
         cluster.lSoilOrganicMatter[i] = std::max(sc::LETHAL_SOIL_ENERGY - 7*dist, 100.0f);
       }
+    }
+  }
+
+#ifdef NDEBUG
+  threadCount = effectiveThreadCount();
+#else
+  threadCount = 1; // keep ADD_CHECK rerun semantics deterministic
+#endif
+  redirectQueues.resize(threadCount);
+  for (unsigned t = 1; t < threadCount; ++t) {
+    workers.emplace_back([this, t]{ threadLocalWorkerIndex = t; workerLoop(); });
+  }
+}
+
+void Block::drainRedirects() {
+  for (auto &queue : redirectQueues) {
+    for (const auto &request : queue) {
+      redirectEnergyToParent(request.first, request.second);
+    }
+    queue.clear();
+  }
+}
+
+Block::~Block() {
+  if (!workers.empty()) {
+    phaseTicket.store(PHASE_STOP, std::memory_order_release);
+    for (std::thread &worker : workers) {
+      worker.join();
     }
   }
 }
@@ -231,64 +313,213 @@ static inline float hsum256_ps(__m256 v) {
 }
 #endif
 
-void Block::step() {
-  size_t elementCount = cells.size();
-  CellCluster *data = cells.data();
-  for (size_t i = 0; i < elementCount; ++i) {
-    cells[i].updated = _mm256_setzero_si256();
-    
-    {
-    	__m256 s = _mm256_set1_ps(sc::CELL_TICK_ENERGY_CONSUMPTION);
-    	__m256 m = _mm256_setzero_ps();
-    	__m256 t = _mm256_set1_ps(sc::CELL_TICK_ENERGY_DECAY_FACTOR);
+// soil energy of an inactive cluster is only evolved lazily on reactivation:
+// per tick the recursion is soilEnergy = max(min(0.99*soilEnergy + 1, NORMAL_SOIL_ENERGY_LEVEL), 0.99*soilEnergy - 1)
+// which is soilEnergy = 100 + (soilEnergy - 100)*0.99^dt as long as soilEnergy <= 808,
+// and max(800, 0.99*soilEnergy - 1) per tick above that
+static inline float soilCatchUp(float s, uint32_t dt) {
+  if (s <= 808.0f) {
+    return 100.0f + (s - 100.0f) * std::pow(0.99f, (float)dt);
+  }
+  while (dt && s > 808.0f) {
+    s = std::max(800.0f, 0.99f*s - 1.0f);
+    --dt;
+  }
+  if (!dt) {
+    return s;
+  }
+  return 100.0f + (s - 100.0f) * std::pow(0.99f, (float)dt);
+}
+
+void Block::metabolizeCluster(size_t clusterIdx) {
+  CellCluster &cluster = cells[clusterIdx];
+  
+  {
+  	__m256 s = _mm256_set1_ps(sc::CELL_TICK_ENERGY_CONSUMPTION);
+  	__m256 m = _mm256_setzero_ps();
+  	__m256 t = _mm256_set1_ps(sc::CELL_TICK_ENERGY_DECAY_FACTOR);
 
 #ifdef COLLECT_STATS
-    	for (int j = 0; j < 4; ++j) {
-    	  stats.energyConsumed[METABOLISM] += hsum256_ps(cells[i].energy[j]);
-    	}
-#endif
-    	cells[i].energy[0] = approachAVX2(s, m, t, cells[i].energy[0]);
-    	cells[i].energy[1] = approachAVX2(s, m, t, cells[i].energy[1]);
-    	cells[i].energy[2] = approachAVX2(s, m, t, cells[i].energy[2]);
-    	cells[i].energy[3] = approachAVX2(s, m, t, cells[i].energy[3]);
-
-#ifdef COLLECT_STATS
-    	for (int j = 0; j < 4; ++j) {
-    	  stats.energyConsumed[METABOLISM] -= hsum256_ps(cells[i].energy[j]);
-    	}
-#endif
-    	cells[i].newEnergy[0] = cells[i].energy[0];
-    	cells[i].newEnergy[1] = cells[i].energy[1];
-    	cells[i].newEnergy[2] = cells[i].energy[2];
-    	cells[i].newEnergy[3] = cells[i].energy[3];
+  	for (int j = 0; j < 4; ++j) {
+  	  stats.energyConsumed[METABOLISM] += hsum256_ps(cluster.newEnergy[j]);
   	}
-  	
-  	{
-    	__m256 s = _mm256_set1_ps(sc::SOIL_ENERGY_TICK_CHANGE_AMOUNT);
-    	__m256 m = _mm256_set1_ps(sc::NORMAL_SOIL_ENERGY_LEVEL);
-    	__m256 t = _mm256_set1_ps(sc::SOIL_ENERGY_TICK_DECAY_FACTOR);
+#endif
+  // commit of the previous tick's transfers (newEnergy) fused with the metabolism update
+  	for (int j = 0; j < 4; ++j) {
+  	  __m256 e = approachAVX2(s, m, t, cluster.newEnergy[j]);
+  	  cluster.energy[j] = e;
+  	  cluster.newEnergy[j] = e;
+  	}
 
-    	cells[i].soilEnergy[0] = approachAVX2(s, m, t, cells[i].soilEnergy[0]);
-    	cells[i].soilEnergy[1] = approachAVX2(s, m, t, cells[i].soilEnergy[1]);
-    	cells[i].soilEnergy[2] = approachAVX2(s, m, t, cells[i].soilEnergy[2]);
-    	cells[i].soilEnergy[3] = approachAVX2(s, m, t, cells[i].soilEnergy[3]);
+#ifdef COLLECT_STATS
+  	for (int j = 0; j < 4; ++j) {
+  	  stats.energyConsumed[METABOLISM] -= hsum256_ps(cluster.energy[j]);
+  	}
+#endif
+  }
+  
+  {
+  	__m256 s = _mm256_set1_ps(sc::SOIL_ENERGY_TICK_CHANGE_AMOUNT);
+  	__m256 m = _mm256_set1_ps(sc::NORMAL_SOIL_ENERGY_LEVEL);
+  	__m256 t = _mm256_set1_ps(sc::SOIL_ENERGY_TICK_DECAY_FACTOR);
+
+  	for (int j = 0; j < 4; ++j) {
+  	  cluster.soilEnergy[j] = approachAVX2(s, m, t, cluster.soilEnergy[j]);
   	}
   }
+  
+  cluster.updated = _mm256_setzero_si256();
+  
+  if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(cluster.type, _mm256_setzero_si256())) == -1) {
+    clusterActive[clusterIdx].store(0, std::memory_order_relaxed);
+    clusterLastActiveTick[clusterIdx] = (uint32_t)tickCounter;
+  }
+}
+
+void Block::reactivateCluster(size_t clusterIdx) {
+  CellCluster &cluster = cells[clusterIdx];
+  uint32_t dt = (uint32_t)(tickCounter - clusterLastActiveTick[clusterIdx]);
+  if (dt) {
+    for (int j = 0; j < 4; ++j) {
+      float s[8];
+      _mm256_storeu_ps(s, cluster.soilEnergy[j]);
+      for (int k = 0; k < 8; ++k) {
+        s[k] = soilCatchUp(s[k], dt);
+      }
+      cluster.soilEnergy[j] = _mm256_loadu_ps(s);
+    }
+  }
+  clusterLastActiveTick[clusterIdx] = (uint32_t)tickCounter;
+}
+
+void Block::activateCellTarget(sf::Vector2i pos) {
+  pos = wrapToBlockDim(pos);
+  size_t clusterIdx = (pos.x + pos.y * sc::BLOCK_DIM.x) / 32;
+  uint8_t expected = 0;
+  if (clusterActive[clusterIdx].compare_exchange_strong(expected, 1, std::memory_order_relaxed)) {
+    reactivateCluster(clusterIdx);
+  }
+}
+
+void Block::prefetchClusterData(size_t clusterIdx) {
+  const char *base = (const char *)&cells[clusterIdx];
+  for (size_t line = 0; line < sizeof(CellCluster); line += 64) {
+    _mm_prefetch(base + line, _MM_HINT_T0);
+  }
+}
+
+void Block::executePhase(uint64_t phase) {
+  unsigned kind = unsigned((phase - 1) % PHASES_PER_TICK);
+  
+  if (kind == 0) {
+    constexpr uint32_t CHUNK = 64;
+    for (;;) {
+      uint32_t start = workCursor.fetch_add(CHUNK, std::memory_order_relaxed);
+      if (start >= CLUSTER_COUNT) {
+        break;
+      }
+      size_t end = std::min<size_t>(start + CHUNK, CLUSTER_COUNT);
+      for (size_t i = start; i < end; ++i) {
+        size_t prefetchIdx = i + 8;
+        if (prefetchIdx < end && clusterActive[prefetchIdx].load(std::memory_order_relaxed)) {
+          const char *base = (const char *)&cells[prefetchIdx];
+          _mm_prefetch(base, _MM_HINT_T0);
+          _mm_prefetch(base + 64, _MM_HINT_T0);
+          _mm_prefetch(base + 128, _MM_HINT_T0);
+          _mm_prefetch(base + 192, _MM_HINT_T0);
+          _mm_prefetch(base + 256, _MM_HINT_T0);
+          _mm_prefetch(base + 320, _MM_HINT_T0);
+          _mm_prefetch(base + 480, _MM_HINT_T0);
+          _mm_prefetch(base + 544, _MM_HINT_T0);
+          _mm_prefetch(base + 736, _MM_HINT_T0);
+        }
+        if (clusterActive[i].load(std::memory_order_relaxed)) {
+          metabolizeCluster(i);
+        }
+      }
+    }
+    return;
+  }
+  
+  uint32_t py = (kind - 1) / 5;
+  uint32_t px = (kind - 1) % 5;
+  uint32_t rowCount = (CLUSTER_ROWS - py + 4) / 5;
+  
+  for (;;) {
+    uint32_t k = workCursor.fetch_add(1, std::memory_order_relaxed);
+    if (k >= rowCount) {
+      break;
+    }
+    uint32_t cy = py + 5 * k;
+    uint32_t activeList[CLUSTER_COLS / 5 + 1];
+    uint32_t nActive = 0;
+    for (uint32_t cx = px; cx < CLUSTER_COLS; cx += 5) {
+      size_t clusterIdx = cx + cy * CLUSTER_COLS;
+      if (!clusterActive[clusterIdx].load(std::memory_order_relaxed)) {
+        continue;
+      }
+      prefetchClusterData(clusterIdx);
+      activeList[nActive++] = uint32_t(clusterIdx);
+      prefetchClusterData(clusterIdx);
+    }
+    for (uint32_t i = 0; i < nActive; ++i) {
+      size_t clusterIdx = activeList[i];
+      update32Cells(sf::Vector2i{int((clusterIdx % CLUSTER_COLS) * 32), int(clusterIdx / CLUSTER_COLS)});
+    }
+  }
+}
+
+void Block::barrierWait() {
+  uint64_t generation = barrierGeneration.load(std::memory_order_acquire);
+  if (barrierArrived.fetch_add(1, std::memory_order_acq_rel) + 1 == threadCount) {
+    barrierArrived.store(0, std::memory_order_relaxed);
+    barrierGeneration.store(generation + 1, std::memory_order_release);
+  }
+  else {
+    while (barrierGeneration.load(std::memory_order_acquire) == generation) {
+      _mm_pause();
+    }
+  }
+}
+
+void Block::runPhase(uint64_t phase) {
+  workCursor.store(0, std::memory_order_relaxed);
+  phaseTicket.store(phase, std::memory_order_release);
+  executePhase(phase);
+  if (!workers.empty()) {
+    barrierWait();
+  }
+}
+
+void Block::workerLoop() {
+  uint64_t seen = 0;
+  for (;;) {
+    uint64_t phase = phaseTicket.load(std::memory_order_acquire);
+    if (phase == seen) {
+      _mm_pause();
+      continue;
+    }
+    if (phase == PHASE_STOP) {
+      return;
+    }
+    seen = phase;
+    executePhase(phase);
+    barrierWait();
+  }
+}
+
+void Block::step() {
+  ++tickCounter;
+  
+  runPhase(nextPhase++); // kind 0: fused commit of last tick's transfers + metabolism + soil
   
   ADD_CHECK([this](){return verifyGridIntegrity();});
   
-  for (int y = 0; y < sc::BLOCK_DIM.y; ++y) {
-    for (int x = 0; x < sc::BLOCK_DIM.x; x += 32) {
-      update32Cells(sf::Vector2i{x, y});
-      ADD_CHECK([this](){return verifyGridIntegrity();});
-    }
+  for (uint64_t c = 1; c < PHASES_PER_TICK; ++c) {
+    runPhase(nextPhase++);
   }
   
-  for (size_t i = 0; i < elementCount; ++i) {
-    for (int j=0; j < 4; ++j){
-      cells[i].energy[j] = cells[i].newEnergy[j];
-    }
-  }
+  drainRedirects();
   
   ADD_CHECK(verifyGridIntegrity());
 }
@@ -303,6 +534,30 @@ void Block::update32Cells(sf::Vector2i pos) {
   }
 
   int updateMask = _mm256_movemask_epi8(toUpdate);
+  {
+    __m256i preSproutMask = _mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(SPROUT));
+    if (!_mm256_testz_si256(preSproutMask, preSproutMask)) {
+      size_t clusterIdx = size_t(pos.x + pos.y * sc::BLOCK_DIM.x) / 32;
+      size_t above = clusterIdx + CLUSTER_COLS;
+      size_t below = clusterIdx - CLUSTER_COLS;
+      if (clusterIdx >= CLUSTER_COLS) {
+        _mm_prefetch((const char *)&cells[below].type, _MM_HINT_T0);
+      }
+      if (above < CLUSTER_COUNT) {
+        _mm_prefetch((const char *)&cells[above].type, _MM_HINT_T0);
+      }
+      if (clusterIdx % CLUSTER_COLS) {
+        _mm_prefetch((const char *)&cells[clusterIdx - 1].type, _MM_HINT_T0);
+      }
+      if (clusterIdx % CLUSTER_COLS != CLUSTER_COLS - 1) {
+        _mm_prefetch((const char *)&cells[clusterIdx + 1].type, _MM_HINT_T0);
+      }
+      const char *slotBase = (const char *)&cellGenomeSlots[clusterIdx * 32];
+      for (size_t line = 0; line < 32 * sizeof(GenomeSlot); line += 64) {
+        _mm_prefetch(slotBase + line, _MM_HINT_T0);
+      }
+    }
+  }
   __m256i updateMasksLoop[4];
   expand_32_bytes_signed(toUpdate, updateMasksLoop[0], updateMasksLoop[1], updateMasksLoop[2], updateMasksLoop[3]);
 
@@ -347,6 +602,14 @@ void Block::update32Cells(sf::Vector2i pos) {
   __m256i sproutMask = _mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(SPROUT));
   int movedUSM = _mm256_movemask_epi8(_mm256_and_si256(sproutMask, toUpdate));
 
+  {
+    uint32_t prefetchMask = (uint32_t)movedUSM;
+    while (prefetchMask) {
+      prefetchSproutGenome(pos + sf::Vector2i(__builtin_ctz(prefetchMask), 0));
+      prefetchMask &= prefetchMask - 1;
+    }
+  }
+
   while (movedUSM) {
     sf::Vector2i _pos = pos + sf::Vector2i(__builtin_ctz(movedUSM), 0);
 
@@ -390,6 +653,8 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
   CellCluster &cells = getCluster(pos);
   CellCluster &cellsAbove = getCluster(pos + sf::Vector2i{0, 1});
   CellCluster &cellsBelow = getCluster(pos + sf::Vector2i{0, -1});
+  _mm_prefetch((const char *)&cellsAbove.newEnergy, _MM_HINT_T0);
+  _mm_prefetch((const char *)&cellsBelow.newEnergy, _MM_HINT_T0);
 
   __m256i ZERO = _mm256_setzero_si256();
   
@@ -449,7 +714,8 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
   for (int i = 0; i < 4; ++i) {
     __m256 countFloat = _mm256_cvtepi32_ps(energyTransferCounts[i]);
     __m256 transferableEnergy = _mm256_max_ps(_mm256_sub_ps(cells.energy[i], _mm256_set1_ps(sc::CELL_ENERGY_TRANSFER_BUFFER)), _mm256_setzero_ps());
-    __m256 energyTransferAmounts = _mm256_blendv_ps(_mm256_div_ps(transferableEnergy, countFloat), _mm256_setzero_ps(), _mm256_cmp_ps(countFloat, _mm256_setzero_ps(), _CMP_EQ_OS));
+    static const __m256 transferReciprocalTable = _mm256_setr_ps(0.0f, 1.0f, 0.5f, 1.0f/3.0f, 0.25f, 0.0f, 0.0f, 0.0f);
+    __m256 energyTransferAmounts = _mm256_mul_ps(transferableEnergy, _mm256_permutevar8x32_ps(transferReciprocalTable, energyTransferCounts[i]));
     cells.newEnergy[i] = _mm256_sub_ps(cells.newEnergy[i], _mm256_mul_ps(countFloat, energyTransferAmounts));
 
     // above
@@ -491,6 +757,13 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
   }
 }
 
+void Block::prefetchSproutGenome(sf::Vector2i pos) {
+  GenomeSlot slot = cellGenomeSlots[pos.x + pos.y * sc::BLOCK_DIM.x];
+  const char *genPtr = (const char *)&genomes[slot.genomeIdx].genes[slot.nextGen];
+  _mm_prefetch(genPtr, _MM_HINT_T0);
+  _mm_prefetch(genPtr + 64, _MM_HINT_T0);
+}
+
 void Block::updateSprout(sf::Vector2i pos) {
   ADD_CHECK([&](){return verifyGridIntegrity();});
   
@@ -502,8 +775,10 @@ void Block::updateSprout(sf::Vector2i pos) {
   sf::Vector2i forward = offsetFromBitmask(oppositeDirectionBitmask(parentBitmask));
   sf::Vector2i rightD = forward.perpendicular();
 
-  ADD_CHECK(cellGenomeIdxGrid[sproutInd] < genomes.size());
-  Gen currentGen = genomes[cellGenomeIdxGrid[sproutInd]].genes[cellNextGenGrid[sproutInd]];
+  GenomeSlot sproutSlot = cellGenomeSlots[sproutInd];
+  const uint32_t sproutGenomeIdx = sproutSlot.genomeIdx;
+  ADD_CHECK(sproutGenomeIdx < genomes.size());
+  Gen currentGen = genomes[sproutGenomeIdx].genes[sproutSlot.nextGen];
 
   sf::Vector2i mainOffset;
   sf::Vector2i rightOffset;
@@ -530,8 +805,7 @@ void Block::updateSprout(sf::Vector2i pos) {
   struct BranchTarget {
     sf::Vector2i pos;
     CellCluster* clust;
-    uint* genIdx;
-    uint* cGen;
+    GenomeSlot* slot;
     CellType spec;
     sf::Vector2i offset;
   };
@@ -541,9 +815,9 @@ void Block::updateSprout(sf::Vector2i pos) {
   sf::Vector2i leftP = wrapToBlockDim(pos + leftOffset);
 
   BranchTarget targets[3] = {
-    {mainP, &getCluster(mainP), &cellGenomeIdxGrid[mainP.x + sc::BLOCK_DIM.x * mainP.y], &cellNextGenGrid[mainP.x + sc::BLOCK_DIM.x * mainP.y], SPROUT, mainOffset},
-    {rightP, &getCluster(rightP), &cellGenomeIdxGrid[rightP.x + sc::BLOCK_DIM.x * rightP.y], &cellNextGenGrid[rightP.x + sc::BLOCK_DIM.x * rightP.y], currentGen.right, rightOffset},
-    {leftP, &getCluster(leftP), &cellGenomeIdxGrid[leftP.x + sc::BLOCK_DIM.x * leftP.y], &cellNextGenGrid[leftP.x + sc::BLOCK_DIM.x * leftP.y], currentGen.left, leftOffset},
+    {mainP, &getCluster(mainP), &cellGenomeSlots[mainP.x + sc::BLOCK_DIM.x * mainP.y], SPROUT, mainOffset},
+    {rightP, &getCluster(rightP), &cellGenomeSlots[rightP.x + sc::BLOCK_DIM.x * rightP.y], currentGen.right, rightOffset},
+    {leftP, &getCluster(leftP), &cellGenomeSlots[leftP.x + sc::BLOCK_DIM.x * leftP.y], currentGen.left, leftOffset},
   };
 
   float &currentCellEnergy = cluster.lEnergy[pos.x%32];
@@ -575,7 +849,7 @@ void Block::updateSprout(sf::Vector2i pos) {
   }
 
   if (blocked) {
-    cellNextGenGrid[sproutInd] = stimulusResponse >= 0 ? stimulusResponse : currentGen.nextGenFail;
+    cellGenomeSlots[sproutInd].nextGen = stimulusResponse >= 0 ? (uint32_t)stimulusResponse : (uint32_t)currentGen.nextGenFail;
     return;
   }
 
@@ -601,6 +875,7 @@ void Block::updateSprout(sf::Vector2i pos) {
       kill(target.pos, OVERGROWN);
       ADD_CHECK([&](){return verifyGridIntegrity();});
     }
+    activateCellTarget(target.pos);
   }
   
   size_t nextGenInd = stimulusResponse >= 0 ? (size_t)stimulusResponse : currentGen.nextGenSuccess;
@@ -609,8 +884,7 @@ void Block::updateSprout(sf::Vector2i pos) {
     BranchTarget &target = targets[0];
     target.clust->lnewEnergy[target.pos.x % 32] = currentCellEnergy - energyExpended - creationCost;
     target.clust->lParent[target.pos.x % 32] = bitmaskFromOffset(-mainOffset);
-    *target.cGen = nextGenInd;
-    *target.genIdx = cellGenomeIdxGrid[sproutInd];
+    *target.slot = {sproutGenomeIdx, uint32_t(nextGenInd)};
     target.clust->lTimeToLive[target.pos.x % 32] = sc::MAX_CELL_LIFETIME;
     target.clust->lType[target.pos.x % 32] = SPROUT;
     target.clust->lEnergyDir[target.pos.x % 32] = 0;
@@ -638,16 +912,16 @@ void Block::updateSprout(sf::Vector2i pos) {
     if (target.spec == SPROUT) {
       cluster.lEnergyDir[pos.x % 32] |= bitmaskFromOffset(target.offset);
       target.clust->lEnergyDir[target.pos.x % 32] = 0;
-      *target.genIdx = cellGenomeIdxGrid[sproutInd];
-      *target.cGen = nextGenInd;
+      *target.slot = {sproutGenomeIdx, uint32_t(nextGenInd)};
 
-      Genome nGen = genomes[cellGenomeIdxGrid[sproutInd]];
-      nGen.ownerCount = 1;
-      if (mutateGenome(nGen.genes.data(), nGen.genes.data() + nGen.genes.size(), randomState)) {
-        genomes.emplace_back(std::move(nGen));
-      } else {
-        ++genomes[cellGenomeIdxGrid[sproutInd]].ownerCount;
-      }
+#ifdef NDEBUG
+      std::ranlux48 &rng = threadRng();
+#else
+      std::ranlux48 &rng = randomState;
+#endif
+      std::pair<int, Gen> mutations[sc::GENOME_SIZE];
+      size_t mutationCount = 0;
+      computeMutations(rng, mutations, mutationCount);
     } else {
       target.clust->lEnergyDir[target.pos.x % 32] = bitmaskFromOffset(-target.offset);
     }
@@ -734,10 +1008,6 @@ void Block::kill(sf::Vector2i pos, DeathCause cause) {
   ++stats.deaths[cause][persistentSelfType];
 #endif
 
-  if (selfType == SPROUT && cellGenomeIdxGrid[pos.x + pos.y * sc::BLOCK_DIM.x] < genomes.size()) {
-    --genomes[cellGenomeIdxGrid[pos.x+pos.y*sc::BLOCK_DIM.x]].ownerCount;
-  }
-
   selfType = NONE;
   char persistentParent = ((char *)&getCluster(pos).parent)[pos.x % 32];
   getCluster(pos).lEnergyDir[pos.x % 32] = 0;
@@ -760,7 +1030,7 @@ void Block::kill(sf::Vector2i pos, DeathCause cause) {
 	}
   
   if (persistentSelfType == SPROUT && persistentParent){
-    redirectEnergyToParent(pos, persistentParent);
+    redirectQueues[threadLocalWorkerIndex].push_back({pos, persistentParent});
   }
   
   // possibly redundant
@@ -774,9 +1044,7 @@ void Block::kill(sf::Vector2i pos, DeathCause cause) {
 }
 
 void Block::redirectEnergyToParent(sf::Vector2i pos, char parent){
-#ifndef NDEBUG
-  size_t counter = 0;
-#endif
+  size_t counter = 0; // also guards against hangs on corrupted chains in release builds
   while (parent) {
     pos = wrapToBlockDim(pos + offsetFromBitmask(parent));
 		char& energyDir = getCluster(pos).lEnergyDir[pos.x%32];
@@ -788,10 +1056,11 @@ void Block::redirectEnergyToParent(sf::Vector2i pos, char parent){
 		else {
 		  break;
 		}
-#ifndef NDEBUG
 		++counter;
 		ADD_CHECK(counter < sc::BLOCK_CELL_COUNT);
-#endif
+		if (counter >= sc::BLOCK_CELL_COUNT) {
+		  break;
+		}
   }
 }
 
@@ -822,7 +1091,7 @@ bool Block::verifyGridIntegrity() const {
       char parent = ((char *)&getCluster(pos).parent)[pos.x % 32];
 
       if (selfType == SPROUT) {
-        if (cellGenomeIdxGrid[x + y * sc::BLOCK_DIM.x] >= genomes.size() && ((char *)&getCluster(pos).updated)[pos.x % 32] != sc::UPDATED_FLAG){
+        if (cellGenomeSlots[x + y * sc::BLOCK_DIM.x].genomeIdx >= genomes.size() && ((char *)&getCluster(pos).updated)[pos.x % 32] != sc::UPDATED_FLAG){
           return false;
         }
       }
