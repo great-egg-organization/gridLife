@@ -43,6 +43,8 @@ static sf::Color simplifiedCellColor(CellType type, float energy) {
     return sf::Color(0x8c, 0x5b, 0x32);
   case ANTENNA:
     return sf::Color::Blue;
+  case SEED:
+    return sf::Color::Yellow;
   default:
     return sf::Color::Transparent;
   }
@@ -130,6 +132,10 @@ void Renderer::render(const Block &block, sf::RenderTarget *target) {
       }
       case ANTENNA: {
         appendEllipse(vertices, sf::Vector2f(x, y), 0.35f, sf::Vector2f{1.f, 1.f}, 12, sf::Color::Blue);
+        break;
+      }
+      case SEED: {
+        appendEllipse(vertices, sf::Vector2f(x, y), 0.25f, sf::Vector2f{1.f, 1.f}, 8, sf::Color::Yellow);
         break;
       }
       }

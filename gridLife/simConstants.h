@@ -19,8 +19,9 @@ namespace sc{
 	constexpr float ANTENNA_SOIL_TICK_DEPLETION_FRACTION = 0.05f;
 	constexpr float ANTENNA_EFFICIENCY = 1.2f;
 	constexpr float SPROUT_ENERGY_EXPENDITURE_FRACTION = 0.1f; // fraction of the sprout's available energy consumed to execute its genome
-	constexpr float ENERGY_EXPENDED_PER_LIFETIME[6] = {0, 3.0f, 1.0f, 1.0f, 8.0f, 8.0f}; // NONE, LEAF, BRANCH, SPROUT, ROOT, ANTENNA
-	constexpr float CELL_CREATE_COSTS[6] = {0, 500, 80, 80, 500, 300}; // NONE, LEAF, BRANCH, SPROUT, ROOT, ANTENNA
+	constexpr float SEED_EJECT_COST = 100.0f; // energy an ejected seed carries with it, paid by the ejecting sprout
+	constexpr float ENERGY_EXPENDED_PER_LIFETIME[7] = {0, 3.0f, 1.0f, 1.0f, 8.0f, 8.0f, 2.0f}; // NONE, LEAF, BRANCH, SPROUT, ROOT, ANTENNA, SEED
+	constexpr float CELL_CREATE_COSTS[7] = {0, 500, 80, 80, 500, 300, 100}; // NONE, LEAF, BRANCH, SPROUT, ROOT, ANTENNA, SEED
 	constexpr float CELL_INITIAL_ENERGY = 10;
 	constexpr uint32_t MAX_CELL_LIFETIME = UINT32_MAX; // lifetime of cells that never die of old age (branches and sprouts)
 	constexpr uint32_t MIN_INITIAL_LIFETIME = 100;

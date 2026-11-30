@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <string>
 
-enum CellType : unsigned char { NONE, LEAF, BRANCH, SPROUT, ROOT, ANTENNA, CELL_TYPE_COUNT };
+enum CellType : unsigned char { NONE, LEAF, BRANCH, SPROUT, ROOT, ANTENNA, SEED, CELL_TYPE_COUNT };
 
 enum DeathCause : unsigned char {
   OLD_AGE,
