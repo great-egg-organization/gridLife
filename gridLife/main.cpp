@@ -76,9 +76,26 @@ void interactiveSim() {
 int main() { interactiveSim(); }
 
 #else
+#include <chrono>
+#include <cstdio>
+
 void performanceTest() {
   AutomaticRerunSystem sim;
-  sim.go();
+  using clock = std::chrono::steady_clock;
+  auto last = clock::now();
+  uint64_t updates = 0;
+  while (true) {
+    sim.step();
+    ++updates;
+    auto now = clock::now();
+    double elapsed = std::chrono::duration<double>(now - last).count();
+    if (elapsed >= 5.0) {
+      std::printf("%.2f updates/s\n", updates / elapsed);
+      std::fflush(stdout);
+      last = now;
+      updates = 0;
+    }
+  }
 }
 
 int main() { performanceTest(); }
