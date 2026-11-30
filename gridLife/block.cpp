@@ -206,6 +206,8 @@ static std::ranlux48 &threadRng() {
 #endif
 
 Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(rerunSys), redirectQueues() {
+  static_assert((sc::BLOCK_DIM.y / (2*PROCESS_SEGMENT_COUNT) * 2 * PROCESS_SEGMENT_COUNT) == sc::BLOCK_DIM.y);
+  
   {
     uintptr_t addr = reinterpret_cast<uintptr_t>(this);
     uintptr_t aligned = (addr + 4095) & ~uintptr_t(4095);
