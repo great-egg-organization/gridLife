@@ -108,10 +108,8 @@ static void randomizeGene(Gen &gene, std::ranlux48 &engine) {
 }
 
 // walks the mutation recursion once; randomizes only the genes that get mutated and records
-// them so the caller can decide whether the (large) genome copy is worth making.
-// currently unused: mutated genes are computed but never written back into `genomes`,
-// so sprouts always inherit their parent's genome verbatim
-[[maybe_unused]] static bool computeMutations(std::ranlux48 &engine, std::pair<int, Gen> *out, size_t &outSize) {
+// them so the caller only has to copy the parent genome when a mutation actually happened
+static bool computeMutations(std::ranlux48 &engine, std::pair<int, Gen> *out, size_t &outSize) {
   constexpr int MASK = (1 << sc::MUTATION_RATE_PER_LEVEL_DENOMINATOR_LENGTH) - 1;
   
   bool anyMutation = false;
@@ -196,7 +194,7 @@ static std::atomic<unsigned> rngSeedCounter{1};
 
 static thread_local uint32_t threadLocalWorkerIndex = 0;
 #ifdef NDEBUG
-[[maybe_unused]] static std::ranlux48 &threadRng() {
+static std::ranlux48 &threadRng() {
   static thread_local std::ranlux48 rng{rngSeedCounter.fetch_add(1)};
   return rng;
 }
@@ -206,6 +204,22 @@ static thread_local uint32_t threadLocalWorkerIndex = 0;
   return rng;
 }
 #endif
+
+uint32_t Block::addGenome(Genome &&g) {
+  std::lock_guard<std::mutex> lock(genomeMutex);
+  uint32_t idx = genomeCount.load(std::memory_order_relaxed);
+  if ((idx & (GENOMES_PER_PAGE - 1)) == 0) {
+    auto page = std::make_unique<GenomePage>();
+    void *pagePtr = page.get();
+    uintptr_t addr = reinterpret_cast<uintptr_t>(pagePtr);
+    uintptr_t aligned = (addr + 4095) & ~uintptr_t(4095);
+    madvise((void *)aligned, sizeof(GenomePage) - (aligned - addr), MADV_HUGEPAGE);
+    genomePages[idx >> GENOMES_PER_PAGE_BITS] = std::move(page);
+  }
+  (*genomePages[idx >> GENOMES_PER_PAGE_BITS]).genomes[idx & (GENOMES_PER_PAGE - 1)] = std::move(g);
+  genomeCount.store(idx + 1, std::memory_order_release);
+  return idx;
+}
 
 Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(rerunSys), redirectQueues() {
   static_assert((sc::BLOCK_DIM.y / (2*PROCESS_SEGMENT_COUNT) * 2 * PROCESS_SEGMENT_COUNT) == sc::BLOCK_DIM.y);
@@ -223,23 +237,19 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
     clusterActive[i].store(0, std::memory_order_relaxed);
   }
   
-  genomes.reserve((sc::BLOCK_DIM.x / 8) * (sc::BLOCK_DIM.y / 8));
-  {
-    uintptr_t addr = reinterpret_cast<uintptr_t>(genomes.data());
-    uintptr_t aligned = (addr + 4095) & ~uintptr_t(4095);
-    madvise((void *)aligned, genomes.capacity() * sizeof(Genome) - (aligned - addr), MADV_HUGEPAGE);
-  }
-  int ind = 0;
+  // page pointers are only ever written before genomeCount makes them reachable,
+  // so sizing the full pointer array up front keeps readers lock-free
+  genomePages.resize((0xFFFFFFFFu >> GENOMES_PER_PAGE_BITS) + 1);
   for (int x=8; x < sc::BLOCK_DIM.x; x+=16){
     for (int y=8; y < sc::BLOCK_DIM.y; y+=16){
-      genomes.emplace_back();
+      Genome initialGenome;
   		for (int i=0; i < sc::GENOME_SIZE; ++i){
-      		randomizeGene(genomes.back().genes[i], randomState);
+      		randomizeGene(initialGenome.genes[i], randomState);
   		}
+      uint32_t genomeIdx = addGenome(std::move(initialGenome));
      
       sf::Vector2i pos{x,y};
-      cellGenomeSlots[x + sc::BLOCK_DIM.x*y] = {uint32_t(ind), 0u};
-      ++ind;
+      cellGenomeSlots[x + sc::BLOCK_DIM.x*y] = {genomeIdx, 0u};
       CellCluster& cluster = getCluster(pos);
   		cluster.lType[pos.x%32] = SPROUT;
   		cluster.lEnergy[pos.x%32] = 10000.0f;
@@ -774,7 +784,7 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
 
 void Block::prefetchSproutGenome(sf::Vector2i pos) {
   GenomeSlot slot = cellGenomeSlots[pos.x + pos.y * sc::BLOCK_DIM.x];
-  const char *genPtr = (const char *)&genomes[slot.genomeIdx].genes[slot.nextGen];
+  const char *genPtr = (const char *)&genome(slot.genomeIdx).genes[slot.nextGen];
   _mm_prefetch(genPtr, _MM_HINT_T0);
   _mm_prefetch(genPtr + 64, _MM_HINT_T0);
 }
@@ -792,8 +802,11 @@ void Block::updateSprout(sf::Vector2i pos) {
 
   GenomeSlot sproutSlot = cellGenomeSlots[sproutInd];
   const uint32_t sproutGenomeIdx = sproutSlot.genomeIdx;
-  ADD_CHECK(sproutGenomeIdx < genomes.size());
-  Gen currentGen = genomes[sproutGenomeIdx].genes[sproutSlot.nextGen];
+  // acquire pairs with addGenome's release store; guarantees the page holding
+  // sproutGenomeIdx is visible and stable
+  const uint32_t liveGenomeCount = genomeCount.load(std::memory_order_acquire);
+  ADD_CHECK(sproutGenomeIdx < liveGenomeCount);
+  Gen currentGen = genome(sproutGenomeIdx).genes[sproutSlot.nextGen];
 
   sf::Vector2i mainOffset;
   sf::Vector2i rightOffset;
@@ -927,7 +940,22 @@ void Block::updateSprout(sf::Vector2i pos) {
     if (target.spec == SPROUT) {
       cluster.lEnergyDir[pos.x % 32] |= bitmaskFromOffset(target.offset);
       target.clust->lEnergyDir[target.pos.x % 32] = 0;
-      *target.slot = {sproutGenomeIdx, uint32_t(nextGenInd)};
+#ifdef NDEBUG
+      std::ranlux48 &rng = threadRng();
+#else
+      std::ranlux48 &rng = randomState;
+#endif
+      std::pair<int, Gen> mutations[sc::GENOME_SIZE];
+      size_t mutationCount = 0;
+      if (computeMutations(rng, mutations, mutationCount)) {
+        Genome childGenome = genome(sproutGenomeIdx);
+        for (size_t m = 0; m < mutationCount; ++m) {
+          childGenome.genes[mutations[m].first] = mutations[m].second;
+        }
+        *target.slot = {addGenome(std::move(childGenome)), uint32_t(nextGenInd)};
+      } else {
+        *target.slot = {sproutGenomeIdx, uint32_t(nextGenInd)};
+      }
     } else {
       target.clust->lEnergyDir[target.pos.x % 32] = bitmaskFromOffset(-target.offset);
     }
@@ -1161,7 +1189,7 @@ bool Block::verifyGridIntegrity() const {
       char parent = ((char *)&getCluster(pos).parent)[pos.x % 32];
 
       if (selfType == SPROUT) {
-        if (cellGenomeSlots[x + y * sc::BLOCK_DIM.x].genomeIdx >= genomes.size() && ((char *)&getCluster(pos).updated)[pos.x % 32] != sc::UPDATED_FLAG){
+        if (cellGenomeSlots[x + y * sc::BLOCK_DIM.x].genomeIdx >= genomeCount.load(std::memory_order_relaxed) && ((char *)&getCluster(pos).updated)[pos.x % 32] != sc::UPDATED_FLAG){
           return false;
         }
       }
