@@ -108,7 +108,7 @@ static void randomizeGene(Gen &gene, std::ranlux48 &engine) {
 }
 
 // walks the mutation recursion once; randomizes only the genes that get mutated and records
-// them so the caller can decide whether the (large) genome copy is worth making
+// them so the caller only has to copy the parent genome when a mutation actually happened
 static bool computeMutations(std::ranlux48 &engine, std::pair<int, Gen> *out, size_t &outSize) {
   constexpr int MASK = (1 << sc::MUTATION_RATE_PER_LEVEL_DENOMINATOR_LENGTH) - 1;
   
@@ -199,11 +199,27 @@ static std::ranlux48 &threadRng() {
   return rng;
 }
 #else
-static std::ranlux48 &threadRng() {
+[[maybe_unused]] static std::ranlux48 &threadRng() {
   static thread_local std::ranlux48 rng{1};
   return rng;
 }
 #endif
+
+uint32_t Block::addGenome(Genome &&g) {
+  std::lock_guard<std::mutex> lock(genomeMutex);
+  uint32_t idx = genomeCount.load(std::memory_order_relaxed);
+  if ((idx & (GENOMES_PER_PAGE - 1)) == 0) {
+    auto page = std::make_unique<GenomePage>();
+    void *pagePtr = page.get();
+    uintptr_t addr = reinterpret_cast<uintptr_t>(pagePtr);
+    uintptr_t aligned = (addr + 4095) & ~uintptr_t(4095);
+    madvise((void *)aligned, sizeof(GenomePage) - (aligned - addr), MADV_HUGEPAGE);
+    genomePages[idx >> GENOMES_PER_PAGE_BITS] = std::move(page);
+  }
+  (*genomePages[idx >> GENOMES_PER_PAGE_BITS]).genomes[idx & (GENOMES_PER_PAGE - 1)] = std::move(g);
+  genomeCount.store(idx + 1, std::memory_order_release);
+  return idx;
+}
 
 Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(rerunSys), redirectQueues() {
   static_assert((sc::BLOCK_DIM.y / (2*PROCESS_SEGMENT_COUNT) * 2 * PROCESS_SEGMENT_COUNT) == sc::BLOCK_DIM.y);
@@ -215,29 +231,25 @@ Block::Block(AutomaticRerunSystem* rerunSys) : randomState(4), autoRerunSys(reru
   }
   memset(cells.data(), 0, cells.size() * sizeof(cells[0]));
   memset(cellGenomeSlots.data(), 0, cellGenomeSlots.size() * sizeof(cellGenomeSlots[0]));
-  memset(clusterLastActiveTick.data(), 0, clusterLastActiveTick.size());
+  memset(clusterSoilTick.data(), 0, clusterSoilTick.size());
   
   for (size_t i = 0; i < CLUSTER_COUNT; ++i) {
     clusterActive[i].store(0, std::memory_order_relaxed);
   }
   
-  genomes.reserve((sc::BLOCK_DIM.x / 8) * (sc::BLOCK_DIM.y / 8));
-  {
-    uintptr_t addr = reinterpret_cast<uintptr_t>(genomes.data());
-    uintptr_t aligned = (addr + 4095) & ~uintptr_t(4095);
-    madvise((void *)aligned, genomes.capacity() * sizeof(Genome) - (aligned - addr), MADV_HUGEPAGE);
-  }
-  int ind = 0;
+  // page pointers are only ever written before genomeCount makes them reachable,
+  // so sizing the full pointer array up front keeps readers lock-free
+  genomePages.resize((0xFFFFFFFFu >> GENOMES_PER_PAGE_BITS) + 1);
   for (int x=8; x < sc::BLOCK_DIM.x; x+=16){
     for (int y=8; y < sc::BLOCK_DIM.y; y+=16){
-      genomes.emplace_back();
+      Genome initialGenome;
   		for (int i=0; i < sc::GENOME_SIZE; ++i){
-      		randomizeGene(genomes.back().genes[i], randomState);
+      		randomizeGene(initialGenome.genes[i], randomState);
   		}
+      uint32_t genomeIdx = addGenome(std::move(initialGenome));
      
       sf::Vector2i pos{x,y};
-      cellGenomeSlots[x + sc::BLOCK_DIM.x*y] = {uint32_t(ind), 0u};
-      ++ind;
+      cellGenomeSlots[x + sc::BLOCK_DIM.x*y] = {genomeIdx, 0u};
       CellCluster& cluster = getCluster(pos);
   		cluster.lType[pos.x%32] = SPROUT;
   		cluster.lEnergy[pos.x%32] = 10000.0f;
@@ -315,22 +327,48 @@ static inline float hsum256_ps(__m256 v) {
 }
 #endif
 
-// soil energy of an inactive cluster is only evolved lazily on reactivation:
+// soil energy is only evolved lazily when a cluster's soil is accessed:
 // per tick the recursion is soilEnergy = max(min(0.99*soilEnergy + 1, NORMAL_SOIL_ENERGY_LEVEL), 0.99*soilEnergy - 1)
 // which is soilEnergy = 100 + (soilEnergy - 100)*0.99^dt as long as soilEnergy <= 808,
 // and max(800, 0.99*soilEnergy - 1) per tick above that
-static inline float soilCatchUp(float s, uint32_t dt) {
-  if (s <= 808.0f) {
-    return 100.0f + (s - 100.0f) * std::pow(0.99f, (float)dt);
+void Block::evolveSoilToTick(size_t clusterIdx) {
+  uint32_t now = (uint32_t)tickCounter;
+  uint32_t last = clusterSoilTick[clusterIdx];
+  if (last == now) {
+    return;
   }
-  while (dt && s > 808.0f) {
-    s = std::max(800.0f, 0.99f*s - 1.0f);
-    --dt;
+  clusterSoilTick[clusterIdx] = now;
+  uint32_t dt = now - last;
+  CellCluster &cluster = cells[clusterIdx];
+  __m256 decay = _mm256_set1_ps(dt == 1 ? 0.99f : std::pow(0.99f, (float)dt));
+  __m256 equilibrium = _mm256_set1_ps(100.0f);
+  __m256 highThreshold = _mm256_set1_ps(808.0f);
+  for (int j = 0; j < 4; ++j) {
+    __m256 s = cluster.soilEnergy[j];
+    __m256 fast = _mm256_fmadd_ps(_mm256_sub_ps(s, equilibrium), decay, equilibrium);
+    uint32_t high = (uint32_t)_mm256_movemask_ps(_mm256_cmp_ps(s, highThreshold, _CMP_GT_OQ));
+    if (high) {
+      // lanes pushed above the equilibrium band (e.g. by deaths) decay by at most one unit per tick
+      float src[8];
+      float result[8];
+      _mm256_storeu_ps(src, s);
+      _mm256_storeu_ps(result, fast);
+      while (high) {
+        int lane = __builtin_ctz(high);
+        high &= high - 1;
+        float v = src[lane];
+        uint32_t d = dt;
+        while (d && v > 808.0f) {
+          v = std::max(800.0f, 0.99f*v - 1.0f);
+          --d;
+        }
+        result[lane] = d ? 100.0f + (v - 100.0f) * std::pow(0.99f, (float)d) : v;
+      }
+      cluster.soilEnergy[j] = _mm256_loadu_ps(result);
+    } else {
+      cluster.soilEnergy[j] = fast;
+    }
   }
-  if (!dt) {
-    return s;
-  }
-  return 100.0f + (s - 100.0f) * std::pow(0.99f, (float)dt);
 }
 
 void Block::metabolizeCluster(size_t clusterIdx) {
@@ -359,39 +397,16 @@ void Block::metabolizeCluster(size_t clusterIdx) {
   	}
 #endif
   }
-  
-  {
-  	__m256 s = _mm256_set1_ps(sc::SOIL_ENERGY_TICK_CHANGE_AMOUNT);
-  	__m256 m = _mm256_set1_ps(sc::NORMAL_SOIL_ENERGY_LEVEL);
-  	__m256 t = _mm256_set1_ps(sc::SOIL_ENERGY_TICK_DECAY_FACTOR);
 
-  	for (int j = 0; j < 4; ++j) {
-  	  cluster.soilEnergy[j] = approachAVX2(s, m, t, cluster.soilEnergy[j]);
-  	}
-  }
-  
   cluster.updated = _mm256_setzero_si256();
-  
+
   if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(cluster.type, _mm256_setzero_si256())) == -1) {
     clusterActive[clusterIdx].store(0, std::memory_order_relaxed);
-    clusterLastActiveTick[clusterIdx] = (uint32_t)tickCounter;
   }
 }
 
 void Block::reactivateCluster(size_t clusterIdx) {
-  CellCluster &cluster = cells[clusterIdx];
-  uint32_t dt = (uint32_t)(tickCounter - clusterLastActiveTick[clusterIdx]);
-  if (dt) {
-    for (int j = 0; j < 4; ++j) {
-      float s[8];
-      _mm256_storeu_ps(s, cluster.soilEnergy[j]);
-      for (int k = 0; k < 8; ++k) {
-        s[k] = soilCatchUp(s[k], dt);
-      }
-      cluster.soilEnergy[j] = _mm256_loadu_ps(s);
-    }
-  }
-  clusterLastActiveTick[clusterIdx] = (uint32_t)tickCounter;
+  evolveSoilToTick(clusterIdx);
 }
 
 void Block::activateCellTarget(sf::Vector2i pos) {
@@ -412,56 +427,56 @@ void Block::prefetchClusterData(size_t clusterIdx) {
 
 void Block::executePhase(uint64_t phase) {
   unsigned kind = unsigned((phase - 1) % PHASES_PER_TICK);
-  
+
+  // scans clusterActive in 32-flag groups with SIMD, appending active cluster indices to out
+  auto scanActive = [this](uint32_t base, uint32_t end, uint32_t *out, uint32_t outCount) {
+    const uint8_t *active = reinterpret_cast<const uint8_t *>(clusterActive.data());
+    const __m256i zero = _mm256_setzero_si256();
+    for (uint32_t i = base; i < end; i += 32) {
+      uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_loadu_si256((const __m256i *)(active + i)), zero));
+      while (mask) {
+        out[outCount++] = i + __builtin_ctz(mask);
+        mask &= mask - 1;
+      }
+    }
+    return outCount;
+  };
+
   if (kind == 0) {
-    constexpr uint32_t CHUNK = 64;
+    constexpr uint32_t CHUNK = 256;
+    uint32_t activeList[CHUNK];
     for (;;) {
       uint32_t start = workCursor.fetch_add(CHUNK, std::memory_order_relaxed);
       if (start >= CLUSTER_COUNT) {
         break;
       }
-      size_t end = std::min<size_t>(start + CHUNK, CLUSTER_COUNT);
-      for (size_t i = start; i < end; ++i) {
-        size_t prefetchIdx = i + 8;
-        if (prefetchIdx < end && clusterActive[prefetchIdx].load(std::memory_order_relaxed)) {
-          const char *base = (const char *)&cells[prefetchIdx];
-          _mm_prefetch(base, _MM_HINT_T0);
-          _mm_prefetch(base + 64, _MM_HINT_T0);
-          _mm_prefetch(base + 128, _MM_HINT_T0);
-          _mm_prefetch(base + 192, _MM_HINT_T0);
-          _mm_prefetch(base + 256, _MM_HINT_T0);
-          _mm_prefetch(base + 320, _MM_HINT_T0);
-          _mm_prefetch(base + 480, _MM_HINT_T0);
-          _mm_prefetch(base + 544, _MM_HINT_T0);
-          _mm_prefetch(base + 736, _MM_HINT_T0);
+      uint32_t end = std::min<uint32_t>(start + CHUNK, CLUSTER_COUNT);
+      uint32_t nActive = scanActive(start, end, activeList, 0);
+      for (uint32_t i = 0; i < nActive; ++i) {
+        if (i + 2 < nActive) {
+          prefetchClusterData(activeList[i + 2]);
         }
-        if (clusterActive[i].load(std::memory_order_relaxed)) {
-          metabolizeCluster(i);
-        }
+        metabolizeCluster(activeList[i]);
       }
     }
     return;
   }
-  
+
   for (;;) {
     uint32_t k = workCursor.fetch_add(1, std::memory_order_relaxed);
     if (k >= PROCESS_SEGMENT_COUNT/2) {
       break;
     }
     uint32_t pyFirstCluster = (kind-1+2*k)*PROCESS_SEGMENT_HEIGHT;
-		uint32_t pyLastCluster = pyFirstCluster + PROCESS_SEGMENT_HEIGHT;
-		uint32_t firstClusterIndex = pyFirstCluster*CLUSTER_COLS;
-		uint32_t lastClusterIndex = pyLastCluster*CLUSTER_COLS+CLUSTER_COLS-1;
+    uint32_t pyLastCluster = pyFirstCluster + PROCESS_SEGMENT_HEIGHT;
+    uint32_t firstClusterIndex = pyFirstCluster*CLUSTER_COLS;
+    uint32_t lastClusterIndex = pyLastCluster*CLUSTER_COLS;
     uint32_t activeList[PROCESS_SEGMENT_HEIGHT*CLUSTER_COLS];
-    uint32_t nActive = 0;
-    for (uint32_t clusterIdx=firstClusterIndex; clusterIdx<lastClusterIndex; ++clusterIdx) {
-      if (!clusterActive[clusterIdx].load(std::memory_order_relaxed)) {
-        continue;
-      }
-      activeList[nActive++] = uint32_t(clusterIdx);
-      prefetchClusterData(clusterIdx);
-    }
+    uint32_t nActive = scanActive(firstClusterIndex, lastClusterIndex, activeList, 0);
     for (uint32_t i = 0; i < nActive; ++i) {
+      if (i + 2 < nActive) {
+        prefetchClusterData(activeList[i + 2]);
+      }
       size_t clusterIdx = activeList[i];
       update32Cells(sf::Vector2i{int((clusterIdx % CLUSTER_COLS) * 32), int(clusterIdx / CLUSTER_COLS)});
     }
@@ -530,6 +545,7 @@ void Block::step() {
 }
 
 void Block::update32Cells(sf::Vector2i pos) {
+  evolveSoilToTick(size_t(pos.x + pos.y * sc::BLOCK_DIM.x) / 32);
   CellCluster &cluster = getCluster(pos);
 
   __m256i toUpdate = _mm256_cmpgt_epi8(cluster.type, cluster.updated);
@@ -696,6 +712,10 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
 
   __m256i energyTransferBitmasks = _mm256_blendv_epi8(ZERO, cells.energyDir, updateMask);
 
+  if (_mm256_testz_si256(energyTransferBitmasks, energyTransferBitmasks)) {
+    return; // no cell in this cluster transfers energy this tick
+  }
+
   // 32 bit integers
   __m256i energyTransferCounts[4];
   {
@@ -782,7 +802,7 @@ void Block::do32CellEnergyTransfers(sf::Vector2i pos, __m256i updateMask) {
 
 void Block::prefetchSproutGenome(sf::Vector2i pos) {
   GenomeSlot slot = cellGenomeSlots[pos.x + pos.y * sc::BLOCK_DIM.x];
-  const char *genPtr = (const char *)&genomes[slot.genomeIdx].genes[slot.nextGen];
+  const char *genPtr = (const char *)&genome(slot.genomeIdx).genes[slot.nextGen];
   _mm_prefetch(genPtr, _MM_HINT_T0);
   _mm_prefetch(genPtr + 64, _MM_HINT_T0);
 }
@@ -800,8 +820,11 @@ void Block::updateSprout(sf::Vector2i pos) {
 
   GenomeSlot sproutSlot = cellGenomeSlots[sproutInd];
   const uint32_t sproutGenomeIdx = sproutSlot.genomeIdx;
-  ADD_CHECK(sproutGenomeIdx < genomes.size());
-  Gen currentGen = genomes[sproutGenomeIdx].genes[sproutSlot.nextGen];
+  // acquire pairs with addGenome's release store; guarantees the page holding
+  // sproutGenomeIdx is visible and stable
+  const uint32_t liveGenomeCount = genomeCount.load(std::memory_order_acquire);
+  ADD_CHECK(sproutGenomeIdx < liveGenomeCount);
+  Gen currentGen = genome(sproutGenomeIdx).genes[sproutSlot.nextGen];
 
   sf::Vector2i mainOffset;
   sf::Vector2i rightOffset;
@@ -965,8 +988,6 @@ void Block::updateSprout(sf::Vector2i pos) {
     if (target.spec == SPROUT) {
       cluster.lEnergyDir[pos.x % 32] |= bitmaskFromOffset(target.offset);
       target.clust->lEnergyDir[target.pos.x % 32] = 0;
-      *target.slot = {sproutGenomeIdx, uint32_t(nextGenInd)};
-
 #ifdef NDEBUG
       std::ranlux48 &rng = threadRng();
 #else
@@ -974,7 +995,15 @@ void Block::updateSprout(sf::Vector2i pos) {
 #endif
       std::pair<int, Gen> mutations[sc::GENOME_SIZE];
       size_t mutationCount = 0;
-      computeMutations(rng, mutations, mutationCount);
+      if (computeMutations(rng, mutations, mutationCount)) {
+        Genome childGenome = genome(sproutGenomeIdx);
+        for (size_t m = 0; m < mutationCount; ++m) {
+          childGenome.genes[mutations[m].first] = mutations[m].second;
+        }
+        *target.slot = {addGenome(std::move(childGenome)), uint32_t(nextGenInd)};
+      } else {
+        *target.slot = {sproutGenomeIdx, uint32_t(nextGenInd)};
+      }
     } else if (target.spec == SEED) {
       // attached seeds are dormant: the parent branch feeds them through its
       // energyDir until they get disconnected and sprout on their own
@@ -1134,6 +1163,9 @@ void Block::update32Antennas(sf::Vector2i pos, __m256i antennaMask) {
 }
 
 void Block::kill(sf::Vector2i pos, DeathCause cause) {
+  // death energy lands in soilEnergy, which is evolved lazily; make sure this cluster's
+  // soil is current before adding to it
+  evolveSoilToTick(size_t(pos.x + pos.y * sc::BLOCK_DIM.x) / 32);
   CellType &selfType = ((CellType *)&getCluster(pos).type)[pos.x % 32];
   CellType persistentSelfType = selfType;
 
@@ -1302,7 +1334,7 @@ bool Block::verifyGridIntegrity() const {
       char parent = ((char *)&getCluster(pos).parent)[pos.x % 32];
 
       if (selfType == SPROUT) {
-        if (cellGenomeSlots[x + y * sc::BLOCK_DIM.x].genomeIdx >= genomes.size() && ((char *)&getCluster(pos).updated)[pos.x % 32] != sc::UPDATED_FLAG){
+        if (cellGenomeSlots[x + y * sc::BLOCK_DIM.x].genomeIdx >= genomeCount.load(std::memory_order_relaxed) && ((char *)&getCluster(pos).updated)[pos.x % 32] != sc::UPDATED_FLAG){
           return false;
         }
       }

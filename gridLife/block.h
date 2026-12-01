@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstdint>
 #include <immintrin.h>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <utility>
 #include <thread>
@@ -48,6 +50,15 @@ struct Gen {
 
 struct Genome {
   std::array<Gen, sc::GENOME_SIZE> genes;
+};
+
+// genomes live in fixed-size pages so element addresses stay stable while other
+// threads append new genomes under genomeMutex
+inline constexpr uint32_t GENOMES_PER_PAGE_BITS = 10;
+inline constexpr uint32_t GENOMES_PER_PAGE = 1u << GENOMES_PER_PAGE_BITS;
+
+struct GenomePage {
+  std::array<Genome, GENOMES_PER_PAGE> genomes;
 };
 
 // per-cell genome state packed into 8 bytes so the whole grid state fits in one
@@ -194,13 +205,15 @@ private:
   std::ranlux48 randomState;
   AutomaticRerunSystem* autoRerunSys;
   std::array<GenomeSlot, sc::BLOCK_CELL_COUNT> cellGenomeSlots;
-  std::vector<Genome> genomes;
+  std::vector<std::unique_ptr<GenomePage>> genomePages;
+  std::atomic<uint32_t> genomeCount{0};
+  std::mutex genomeMutex;
 
   uint64_t tickCounter = 0;
-  // empty clusters are excluded from all per-tick work; soil energy of inactive clusters is
-  // caught up lazily via soilCatchUp when a cluster is reactivated
+  // empty clusters are excluded from all per-tick work; soil energy is evolved lazily via
+  // evolveSoilToTick, stamped per cluster with the last tick the evolution was applied
   std::array<std::atomic<uint8_t>, CLUSTER_COUNT> clusterActive;
-  std::array<uint32_t, CLUSTER_COUNT> clusterLastActiveTick;
+  std::array<uint32_t, CLUSTER_COUNT> clusterSoilTick;
 
   unsigned threadCount = 1;
   std::vector<std::thread> workers;
@@ -227,6 +240,14 @@ private:
   void updateSprout(sf::Vector2i pos);
   void updateSeed(sf::Vector2i pos);
   void prefetchSproutGenome(sf::Vector2i pos);
+
+  // appends a genome and returns its index; safe to call from update threads,
+  // readers can access existing genomes without locking
+  uint32_t addGenome(Genome &&g);
+  [[nodiscard]] Genome &genome(uint32_t idx) {
+    return (*genomePages[idx >> GENOMES_PER_PAGE_BITS]).genomes[idx & (GENOMES_PER_PAGE - 1)];
+  }
+
   void update32Leafs(sf::Vector2i first, __m256i leafMask);
   void update32Roots(sf::Vector2i first, __m256i rootMask);
   void update32Antennas(sf::Vector2i first, __m256i antennaMask);
@@ -236,6 +257,7 @@ private:
 
   void metabolizeCluster(size_t clusterIdx);
   void reactivateCluster(size_t clusterIdx);
+  void evolveSoilToTick(size_t clusterIdx);
   void activateCellTarget(sf::Vector2i pos);
   void executePhase(uint64_t phase);
   void prefetchClusterData(size_t clusterIdx);
