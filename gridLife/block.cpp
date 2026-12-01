@@ -76,7 +76,7 @@ static void expand_32_bytes_signed(__m256i src_256, __m256i &out0,
 }
 
 static void randomizeGene(Gen &gene, std::ranlux48 &engine) {
-  constexpr std::array possibilities = { NONE, LEAF, SPROUT, ROOT, ANTENNA };
+  constexpr std::array possibilities = { NONE, LEAF, SPROUT, ROOT, ANTENNA, SEED };
   constexpr std::array growDirs = { GrowDirection::FORWARD, GrowDirection::LEFT, GrowDirection::RIGHT };
   std::uniform_int_distribution<int> cellTypeDist(0, possibilities.size() - 1);
   std::uniform_int_distribution<int> jumpDist(0, sc::GENOME_SIZE-1);
@@ -626,6 +626,21 @@ void Block::update32Cells(sf::Vector2i pos) {
 		movedUSM &= _mm256_movemask_epi8(toUpdate);
   }
   
+  __m256i seedMask = _mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(SEED));
+  int movedSeedMask = _mm256_movemask_epi8(_mm256_and_si256(seedMask, toUpdate));
+
+  while (movedSeedMask) {
+    sf::Vector2i _pos = pos + sf::Vector2i(__builtin_ctz(movedSeedMask), 0);
+
+    updateSeed(_pos);
+    ADD_CHECK([this](){return verifyGridIntegrity();});
+
+    movedSeedMask &= movedSeedMask - 1;
+    toUpdate = _mm256_cmpgt_epi8(cluster.type, cluster.updated);
+		movedSeedMask &= _mm256_movemask_epi8(toUpdate);
+		movedSeedMask &= _mm256_movemask_epi8(_mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(SEED)));
+  }
+  
   __m256i leafMask = _mm256_and_si256(_mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(LEAF)), toUpdate);
   __m256i rootMask = _mm256_and_si256(_mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(ROOT)), toUpdate);
   __m256i antennaMask = _mm256_and_si256(_mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(ANTENNA)), toUpdate);
@@ -643,8 +658,11 @@ void Block::update32Cells(sf::Vector2i pos) {
   	ADD_CHECK([this](){return verifyGridIntegrity();});
 	}
   
-  sproutMask = _mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(SPROUT));
-  do32CellEnergyTransfers(pos, _mm256_andnot_si256(sproutMask, toUpdate));
+  // sprouts and seeds are never energy transfer sources; seeds are passive targets
+  // that stockpile energy until they sprout
+  __m256i noTransferMask = _mm256_or_si256(_mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(SPROUT)),
+                                           _mm256_cmpeq_epi8(cluster.type, _mm256_set1_epi8(SEED)));
+  do32CellEnergyTransfers(pos, _mm256_andnot_si256(noTransferMask, toUpdate));
   ADD_CHECK([this](){return verifyGridIntegrity();});
 
 	cluster.updated = _mm256_set1_epi8(sc::UPDATED_FLAG);
@@ -854,7 +872,37 @@ void Block::updateSprout(sf::Vector2i pos) {
   }
 
   if (blocked) {
-    cellGenomeSlots[sproutInd].nextGen = stimulusResponse >= 0 ? (uint32_t)stimulusResponse : (uint32_t)currentGen.nextGenFail;
+    size_t failGenInd = stimulusResponse >= 0 ? (size_t)stimulusResponse : (size_t)currentGen.nextGenFail;
+    cellGenomeSlots[sproutInd].nextGen = (uint32_t)failGenInd;
+
+    // a blocked sprout ejects a seed forward: the seed flies through empty cells,
+    // destroys non-branch cells on impact and sprouts there immediately (it has no
+    // parent connection); branches stop it, in which case it sprouts right before them
+    if (currentCellEnergy >= sc::SEED_EJECT_COST && targets[0].clust->lType[targets[0].pos.x % 32] != BRANCH) {
+      CellType mainTargetType = targets[0].clust->lType[targets[0].pos.x % 32];
+      if (mainTargetType != NONE) {
+        ADD_CHECK([&](){return verifyGridIntegrity();});
+        kill(targets[0].pos, OVERGROWN);
+        ADD_CHECK([&](){return verifyGridIntegrity();});
+      }
+      activateCellTarget(targets[0].pos);
+      size_t ti = targets[0].pos.x % 32;
+      targets[0].clust->lType[ti] = mainTargetType == NONE ? SEED : SPROUT;
+      targets[0].clust->lEnergyDir[ti] = mainTargetType == NONE ? bitmaskFromOffset(mainOffset) : 0;
+      targets[0].clust->lEnergy[ti] = sc::SEED_EJECT_COST;
+      targets[0].clust->lnewEnergy[ti] = sc::SEED_EJECT_COST;
+      targets[0].clust->lParent[ti] = 0;
+      targets[0].clust->lTimeToLive[ti] = sc::MAX_CELL_LIFETIME;
+      targets[0].clust->lUpdated[ti] = sc::UPDATED_FLAG;
+      *targets[0].slot = {sproutGenomeIdx, uint32_t(failGenInd)};
+      currentCellEnergy -= sc::SEED_EJECT_COST;
+      cluster.lnewEnergy[pos.x % 32] -= sc::SEED_EJECT_COST;
+
+#ifdef COLLECT_STATS
+      stats.energyConsumed[CELL_CREATION] += sc::SEED_EJECT_COST;
+      ++stats.cellsProduced[SEED];
+#endif
+    }
     return;
   }
 
@@ -912,7 +960,7 @@ void Block::updateSprout(sf::Vector2i pos) {
     target.clust->lEnergy[target.pos.x % 32] = sc::CELL_INITIAL_ENERGY;
     target.clust->lnewEnergy[target.pos.x % 32] = sc::CELL_INITIAL_ENERGY;
     target.clust->lParent[target.pos.x % 32] = bitmaskFromOffset(-target.offset);
-    target.clust->lTimeToLive[target.pos.x % 32] = target.spec == SPROUT ? sc::MAX_CELL_LIFETIME : lifetimeShare;
+    target.clust->lTimeToLive[target.pos.x % 32] = (target.spec == SPROUT || target.spec == SEED) ? sc::MAX_CELL_LIFETIME : lifetimeShare;
     target.clust->lUpdated[target.pos.x % 32] = sc::UPDATED_FLAG;
     if (target.spec == SPROUT) {
       cluster.lEnergyDir[pos.x % 32] |= bitmaskFromOffset(target.offset);
@@ -927,10 +975,92 @@ void Block::updateSprout(sf::Vector2i pos) {
       std::pair<int, Gen> mutations[sc::GENOME_SIZE];
       size_t mutationCount = 0;
       computeMutations(rng, mutations, mutationCount);
+    } else if (target.spec == SEED) {
+      // attached seeds are dormant: the parent branch feeds them through its
+      // energyDir until they get disconnected and sprout on their own
+      cluster.lEnergyDir[pos.x % 32] |= bitmaskFromOffset(target.offset);
+      target.clust->lEnergyDir[target.pos.x % 32] = 0;
+      *target.slot = {sproutGenomeIdx, uint32_t(nextGenInd)};
     } else {
       target.clust->lEnergyDir[target.pos.x % 32] = bitmaskFromOffset(-target.offset);
     }
   }
+}
+
+// seeds with a parent are dormant energy targets; parentless (ejected) seeds fly
+// forward one cell per tick, destroying non-branch cells on impact and turning into
+// sprouts immediately since nothing connects them to a parent organism
+void Block::updateSeed(sf::Vector2i pos) {
+  CellCluster& cluster = getCluster(pos);
+  size_t i = pos.x % 32;
+  size_t selfInd = pos.x + pos.y * sc::BLOCK_DIM.x;
+
+  if (cluster.lParent[i]) {
+    return;
+  }
+
+  char dir = cluster.lEnergyDir[i];
+
+  if (!dir) {
+    // lost flight direction: sprout where the seed sits
+    cluster.lType[i] = SPROUT;
+    cluster.lTimeToLive[i] = sc::MAX_CELL_LIFETIME;
+    cluster.lUpdated[i] = sc::UPDATED_FLAG;
+#ifdef COLLECT_STATS
+    ++stats.cellsProduced[SPROUT];
+#endif
+    return;
+  }
+
+  sf::Vector2i targetPos = wrapToBlockDim(pos + offsetFromBitmask(dir));
+  CellCluster& targetClust = getCluster(targetPos);
+  size_t ti = targetPos.x % 32;
+  CellType targetType = targetClust.lType[ti];
+
+  if (targetType == BRANCH) {
+    // branches stop seeds: sprout right before them
+    cluster.lType[i] = SPROUT;
+    cluster.lTimeToLive[i] = sc::MAX_CELL_LIFETIME;
+    cluster.lUpdated[i] = sc::UPDATED_FLAG;
+    cluster.lEnergyDir[i] = 0;
+#ifdef COLLECT_STATS
+    ++stats.cellsProduced[SPROUT];
+#endif
+    return;
+  }
+
+  if (targetType != NONE) {
+    ADD_CHECK([&](){return verifyGridIntegrity();});
+    kill(targetPos, OVERGROWN);
+    ADD_CHECK([&](){return verifyGridIntegrity();});
+  }
+
+  activateCellTarget(targetPos);
+
+  float energy = cluster.lEnergy[i];
+  float newEnergy = cluster.lnewEnergy[i];
+  GenomeSlot slot = cellGenomeSlots[selfInd];
+
+  targetClust.lType[ti] = targetType == NONE ? SEED : SPROUT;
+  targetClust.lEnergyDir[ti] = targetType == NONE ? dir : 0;
+  targetClust.lEnergy[ti] = energy;
+  targetClust.lnewEnergy[ti] = newEnergy;
+  targetClust.lParent[ti] = 0;
+  targetClust.lTimeToLive[ti] = sc::MAX_CELL_LIFETIME;
+  targetClust.lUpdated[ti] = sc::UPDATED_FLAG;
+  cellGenomeSlots[targetPos.x + targetPos.y * sc::BLOCK_DIM.x] = slot;
+
+  cluster.lType[i] = NONE;
+  cluster.lEnergy[i] = 0;
+  cluster.lnewEnergy[i] = 0;
+  cluster.lParent[i] = 0;
+  cluster.lEnergyDir[i] = 0;
+
+#ifdef COLLECT_STATS
+  if (targetType != NONE) {
+    ++stats.cellsProduced[SPROUT];
+  }
+#endif
 }
 
 void Block::update32Leafs(sf::Vector2i pos, __m256i leafMask) {
@@ -1043,8 +1173,19 @@ void Block::kill(sf::Vector2i pos, DeathCause cause) {
   for (const sf::Vector2i &o : adjacentOffs){
     sf::Vector2i _pos = wrapToBlockDim(pos + o);
     CellCluster& clust = getCluster(_pos);
-    clust.lEnergyDir[_pos.x%32] &= ~bitmaskFromOffset(-o);
-    clust.lParent[_pos.x%32] &= ~bitmaskFromOffset(-o);
+    char backBit = bitmaskFromOffset(-o);
+    bool wasConnectedToDeadCell = clust.lParent[_pos.x%32] & backBit;
+    clust.lEnergyDir[_pos.x%32] &= ~backBit;
+    clust.lParent[_pos.x%32] &= ~backBit;
+    if (wasConnectedToDeadCell && clust.lType[_pos.x%32] == SEED){
+      // a seed disconnected from its parent sprouts immediately
+      clust.lType[_pos.x%32] = SPROUT;
+      clust.lEnergyDir[_pos.x%32] = 0;
+      clust.lTimeToLive[_pos.x%32] = sc::MAX_CELL_LIFETIME;
+#ifdef COLLECT_STATS
+      ++stats.cellsProduced[SPROUT];
+#endif
+    }
   }
 }
 
@@ -1147,6 +1288,10 @@ bool Block::verifyGridIntegrity() const {
   };
   auto energyDirsOf = [&](uint32_t idx) {
     sf::Vector2i pos = cellPos(idx);
+    if (((CellType *)&getCluster(pos).type)[pos.x % 32] == SEED &&
+        !((const char *)&getCluster(pos).parent)[pos.x % 32]) {
+      return (char)0;
+    }
     return ((const char *)&getCluster(pos).energyDir)[pos.x % 32];
   };
 
@@ -1172,12 +1317,17 @@ bool Block::verifyGridIntegrity() const {
       if (energyDirs & ~DIR_BITS){
         return false;
       }
-      while (energyDirs) {
+      // a parentless seed's energyDir is its flight direction, not a transfer link
+      bool flyingSeed = selfType == SEED && !parent;
+      if (flyingSeed && __builtin_popcount(energyDirs) > 1){
+        return false;
+      }
+      while (energyDirs && !flyingSeed) {
         char next = energyDirs & (energyDirs - 1);
         sf::Vector2i targetPos = wrapToBlockDim(pos + offsetFromBitmask(energyDirs ^ next));
         CellType targetCellType;
         targetCellType = ((CellType *)&getCluster(targetPos).type)[targetPos.x % 32];
-        if(targetCellType != BRANCH && ((targetCellType != SPROUT && targetCellType != BRANCH) || selfType != BRANCH)){
+        if(targetCellType != BRANCH && ((targetCellType != SPROUT && targetCellType != BRANCH && targetCellType != SEED) || selfType != BRANCH)){
           return false;
         }
         energyDirs = next;

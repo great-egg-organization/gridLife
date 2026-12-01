@@ -13,6 +13,7 @@ static std::string cellTypeToString(CellType t){
     case SPROUT: return "SPROUT";
     case ROOT: return "ROOT";
     case ANTENNA: return "ANTENNA";
+    case SEED: return "SEED";
     default: assert(false);
   }
   return "";
