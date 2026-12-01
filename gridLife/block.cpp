@@ -897,7 +897,7 @@ void Block::updateSprout(sf::Vector2i pos) {
   if (blocked) {
     size_t failGenInd = stimulusResponse >= 0 ? (size_t)stimulusResponse : (size_t)currentGen.nextGenFail;
     cellGenomeSlots[sproutInd].nextGen = (uint32_t)failGenInd;
-
+/*
     // a blocked sprout ejects a seed forward: the seed flies through empty cells,
     // destroys non-branch cells on impact and sprouts there immediately (it has no
     // parent connection); branches stop it, in which case it sprouts right before them
@@ -926,6 +926,7 @@ void Block::updateSprout(sf::Vector2i pos) {
       ++stats.cellsProduced[SEED];
 #endif
     }
+*/
     return;
   }
 
@@ -985,7 +986,7 @@ void Block::updateSprout(sf::Vector2i pos) {
     target.clust->lParent[target.pos.x % 32] = bitmaskFromOffset(-target.offset);
     target.clust->lTimeToLive[target.pos.x % 32] = (target.spec == SPROUT || target.spec == SEED) ? sc::MAX_CELL_LIFETIME : lifetimeShare;
     target.clust->lUpdated[target.pos.x % 32] = sc::UPDATED_FLAG;
-    if (target.spec == SPROUT) {
+    if (target.spec == SPROUT || target.spec == SEED) {
       cluster.lEnergyDir[pos.x % 32] |= bitmaskFromOffset(target.offset);
       target.clust->lEnergyDir[target.pos.x % 32] = 0;
 #ifdef NDEBUG
@@ -1004,12 +1005,6 @@ void Block::updateSprout(sf::Vector2i pos) {
       } else {
         *target.slot = {sproutGenomeIdx, uint32_t(nextGenInd)};
       }
-    } else if (target.spec == SEED) {
-      // attached seeds are dormant: the parent branch feeds them through its
-      // energyDir until they get disconnected and sprout on their own
-      cluster.lEnergyDir[pos.x % 32] |= bitmaskFromOffset(target.offset);
-      target.clust->lEnergyDir[target.pos.x % 32] = 0;
-      *target.slot = {sproutGenomeIdx, uint32_t(nextGenInd)};
     } else {
       target.clust->lEnergyDir[target.pos.x % 32] = bitmaskFromOffset(-target.offset);
     }

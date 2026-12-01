@@ -89,7 +89,7 @@ void performanceTest() {
     ++updates;
     auto now = clock::now();
     double elapsed = std::chrono::duration<double>(now - last).count();
-    if (elapsed >= 5.0) {
+    if (updates >= 200) {
       std::printf("%.2f updates/s\n", updates / elapsed);
       std::fflush(stdout);
       last = now;
