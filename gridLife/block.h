@@ -197,10 +197,10 @@ private:
   std::vector<Genome> genomes;
 
   uint64_t tickCounter = 0;
-  // empty clusters are excluded from all per-tick work; soil energy of inactive clusters is
-  // caught up lazily via soilCatchUp when a cluster is reactivated
+  // empty clusters are excluded from all per-tick work; soil energy is evolved lazily via
+  // evolveSoilToTick, stamped per cluster with the last tick the evolution was applied
   std::array<std::atomic<uint8_t>, CLUSTER_COUNT> clusterActive;
-  std::array<uint32_t, CLUSTER_COUNT> clusterLastActiveTick;
+  std::array<uint32_t, CLUSTER_COUNT> clusterSoilTick;
 
   unsigned threadCount = 1;
   std::vector<std::thread> workers;
@@ -235,6 +235,7 @@ private:
 
   void metabolizeCluster(size_t clusterIdx);
   void reactivateCluster(size_t clusterIdx);
+  void evolveSoilToTick(size_t clusterIdx);
   void activateCellTarget(sf::Vector2i pos);
   void executePhase(uint64_t phase);
   void prefetchClusterData(size_t clusterIdx);
